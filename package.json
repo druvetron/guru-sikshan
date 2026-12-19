@@ -1,15 +1,12 @@
 {
   "name": "guru-sikshan",
   "private": true,
-  "workspaces": [
-    "packages/*"
-  ],
+  "description": "Guru Sikshan monorepo. Each package has its own package.json / lockfile; these scripts are shortcuts.",
   "scripts": {
-    "dev:dashboard": "yarn workspace frontend-dashboard dev",
-    "dev:teacher": "yarn workspace frontend-teacher-app dev",
-    "dev:backend": "yarn workspace backend-api dev"
-  },
-  "overrides": {
-    "esbuild": "0.27.2"
+    "install:all": "npm --prefix packages/backend-api install && npm --prefix packages/frontend-dashboard install && npm --prefix packages/frontend-teacher-app install",
+    "dev:backend": "npm --prefix packages/backend-api run dev",
+    "dev:dashboard": "npm --prefix packages/frontend-dashboard run dev",
+    "dev:teacher": "npm --prefix packages/frontend-teacher-app run dev",
+    "build:all": "npm --prefix packages/backend-api run build && npm --prefix packages/frontend-dashboard run build && npm --prefix packages/frontend-teacher-app run build"
   }
 }

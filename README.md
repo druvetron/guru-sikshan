@@ -1,68 +1,93 @@
-# Guru Sikshan - AI-Powered Teacher Training Platform
+# Guru Sikshan
 
-An intelligent platform for continuous teacher professional development that uses AI to analyze teacher-reported issues, identify competency gaps, and deliver personalized micro-learning modules.
+A teacher professional-development platform. Teachers report classroom issues from the teacher app. The AI service then maps each issue to a competency gap and assigns a personalized training. Admins manage teachers, issues, modules and lesson plans from the dashboard.
 
-## Overview
+This repo merges the teacher app and issue → training AI flow from `guru-sikshan-main` with the admin architecture from `guru-sikshan-june13` (JWT and roles, admin management, module library, lesson planner and partner API). **RAGFlow has been removed.** Gemini is the only LLM, and Supabase is the only data store.
 
-Guru Sikshan addresses the challenge of providing contextualized, ongoing professional development for teachers in resource-constrained educational environments. The system creates a feedback loop where teachers report classroom challenges, AI analyzes these issues to identify competency gaps, and delivers targeted training modules tailored to individual needs.
+## Architecture
 
-## Features
+```
+frontend-teacher-app (React, :8080)  ─┐
+frontend-dashboard   (React, :5173)  ─┤  Bearer JWT
+                                      ▼
+backend-api (Express + TS, :3000) ───────────── Supabase (Postgres + Storage)
+  /api/teacher/*   teacher login, issues, trainings, training feedback
+  /api/admin/*     admin login, admins, teachers, activity logs
+  /api/dashboard/* issues, stats, modules + upload, training feedback, lesson plans
+        │  issue submitted / lesson generate
+        ▼
+ai-personalization (Flask, :5001) ────────────── Supabase, Gemini
+  /api/issue-to-training   issue → gap → module → personalized message
+  /api/lesson/*            lesson plan + worksheet (grounded on module text)
+  /api/resources*          curated NCERT/DSERT/UNESCO resources
+  /api/public/auth/token   partner client_credentials → scoped JWT
+  /api/public/chat/*       partner chat (Gemini), rate-limited + audit-logged
+```
 
-- Teacher issue reporting via mobile app
-- AI-powered competency gap analysis using semantic search
-- Personalized training module recommendations
-- Progress tracking and completion monitoring
-- Admin dashboard for monitoring and analytics
-- Multi-language support (English and Hindi)
-- PDF-based training content management
-- Feedback collection and training effectiveness measurement
+**Auth**
+- `backend-api` signs JWTs `{ user_id, email, role }` with `JWT_SECRET`.
+- Roles are `super_admin`, `admin` (dashboard) and `teacher` (teacher app).
+- The AI service verifies the same tokens.
+- Partners get separate scoped tokens through `/api/public/auth/token`.
+- All Supabase tables have RLS on with no policies, so only the service-role key (server side) can touch data.
 
-## Tech Stack
+**Module uploads (replacement for RAGFlow)**
+- The file goes to the private Storage bucket `training-modules`.
+- PDF text is extracted into `training_modules.full_content`.
+- The lesson planner and partner chat do a plain-text search over that content to ground Gemini.
 
-### Frontend
+## Setup
 
-**Teacher Mobile App**
-- React Native with Expo
-- TypeScript
-- React Navigation
-- Custom UI components
-- Context API for state management
+1. **Database** (pick one). The code talks to Supabase's API, so it needs Supabase, either cloud or local in Docker; a bare Postgres/MySQL is not enough.
+   - **Supabase Cloud**: run `supabase/migrations/20261218000000_guru_sikshan_schema.sql` in the SQL editor, or with `supabase db push`.
+   - **Local Supabase in Docker** (no cloud account): install the Supabase CLI (`brew install supabase/tap/supabase`), then from the repo root run `supabase start` (config is in `supabase/config.jsonc`). The migration is applied automatically; `supabase db reset` wipes and re-applies it. `supabase status -o env` prints `SERVICE_ROLE_KEY`. Postgres is at `postgresql://postgres:postgres@127.0.0.1:54322/postgres` and Studio at http://127.0.0.1:54323.
+     In `.env` use `SUPABASE_URL=http://host.docker.internal:54321`. The same value works inside `docker compose` and when running packages directly (outside a container it is mapped to 127.0.0.1).
+   - Either way this creates every table and the `training-modules` bucket.
+2. **Env**: `cp .env.example .env` and fill in the Supabase URL and service-role key, `JWT_SECRET` and `GEMINI_API_KEY`.
+3. **First admin and a teacher**:
+   ```bash
+   cd packages/backend-api && npm install
+   npm run create-user -- --type admin --name "Admin" --email admin@example.org --password 'choose-one' --role super_admin
+   npm run create-user -- --type teacher --name "Teacher" --email teacher@example.org --password 'choose-one' --cluster "Cluster A" --employee-id T001
+   ```
+   You can also create teachers from the dashboard later.
 
-**Admin Dashboard**
-- React with Vite
-- TypeScript
-- shadcn/ui components
-- Tailwind CSS
-- React Router v6
-- React Query
+## Run
 
-### Backend
+**Everything in Docker**
+```bash
+docker compose up --build
+```
+- Dashboard: http://localhost:5173
+- Teacher app: http://localhost:8080
+- API: http://localhost:3000
+- AI service: http://localhost:5001
 
-**API Server**
-- Node.js with Express.js
-- TypeScript
-- Supabase client for database
-- bcrypt for authentication
-- CORS middleware
-- Port: 3000
+**Package by package (dev)**
+```bash
+# AI service
+cd packages/ai-personalization && python3.11 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt && cd src && python app.py
 
-**AI Personalization Service**
-- Python with Flask
-- Google Gemini API (gemini-pro)
-- sentence-transformers (all-MiniLM-L6-v2)
-- ChromaDB for vector storage
-- pdfplumber for PDF processing
-- Port: 5001
+# backend
+cd packages/backend-api && npm install && npm run dev
 
-### Database & Storage
+# frontends
+cd packages/frontend-dashboard && npm install && npm run dev      # :5173
+cd packages/frontend-teacher-app && npm install && npm run dev    # :8080
+```
 
-- PostgreSQL via Supabase
-- Supabase Auth for authentication
-- Supabase Storage for PDF modules
+**Partner API client**: `cd packages/ai-personalization/src && python -m scripts.create_client --name "Partner X"`
 
-### AI/ML
+## Environment variables
 
-- Semantic search with sentence-transformers/all-MiniLM-L6-v2
-- Google Gemini for content generation and embeddings
-- RAG (Retrieval Augmented Generation) system
-- ChromaDB for persistent vector storage
+See `.env.example`. These are required:
+- `SUPABASE_URL`
+- `SUPABASE_SERVICE_ROLE_KEY`
+- `JWT_SECRET`
+- `GEMINI_API_KEY`, which the AI features need. Without it the issue flow falls back to a fixed message.
+
+## Notes
+
+- `supabase/functions/summarize-module/index.ts` is an empty placeholder from the original repo.
+- The partner rate limiter is in-memory, so with more than one AI-service instance, move it to Redis.

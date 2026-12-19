@@ -1,40 +1,62 @@
-import express from 'express';
+import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
+import { config } from './config.js';
+import { requireAuth, requireDashboardUser } from './auth.js';
 import teacherRoutes from './teacher-routes.js';
 import dashboardRoutes from './dashboard-routes.js';
+import adminRoutes from './admin-routes.js';
 
 const app = express();
 
-// ✅ FIXED: Explicitly allow your Frontend ports
 app.use(cors({
-  origin: [
-    'http://localhost:8080',      // Teacher App (localhost)
-    'http://127.0.0.1:8080',      // Teacher App (IPv4)
-    'http://localhost:5173',      // Dashboard (Vite default)
-    'http://127.0.0.1:5173'       // Dashboard (IPv4)
-  ],
-  credentials: true,              // Allow cookies/auth headers
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization']
+  origin(origin, callback) {
+    // Allow same-origin / curl (no Origin header) and the configured frontends
+    if (!origin || config.corsOrigins.includes(origin)) return callback(null, true);
+    console.error(`[CORS] BLOCKED: ${origin}`);
+    return callback(new Error('CORS blocked'), false);
+  },
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept'],
+  optionsSuccessStatus: 200,
+  maxAge: 86400,
 }));
 
-app.use(express.json());
+app.use(express.json({ limit: '2mb' }));
+app.use(express.urlencoded({ extended: true }));
 
-// Health check
-app.get('/health', (req, res) => {
-  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+app.use((req, _res, next) => {
+  console.log(`${req.method} ${req.path}`);
+  next();
 });
 
-// Mount routes
-app.use('/api/teacher', teacherRoutes);
-app.use('/api/dashboard', dashboardRoutes);
+app.get('/health', (_req, res) => {
+  res.json({ status: 'ok', service: 'backend-api', timestamp: new Date().toISOString() });
+});
 
-const PORT = parseInt(process.env.PORT || '3000', 10);
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Backend running on port ${PORT}`);
-  console.log(`Local: http://localhost:${PORT}`);
-  console.log(`Network: http://0.0.0.0:${PORT}`);
-  console.log('\nAvailable routes:');
-  console.log('  Teacher App: /api/teacher/*');
-  console.log('  Dashboard: /api/dashboard/*');
+// Dashboard-only areas: an admin/super_admin token is required everywhere
+// except the admin login endpoint. Teacher tokens are rejected here.
+const dashboardGuard = [requireAuth(), requireDashboardUser()];
+const adminGuard = (req: Request, res: Response, next: NextFunction) => {
+  if (req.path === '/auth/login') return next();
+  dashboardGuard[0](req, res, () => dashboardGuard[1](req, res, next));
+};
+
+app.use('/api/teacher', teacherRoutes);
+app.use('/api/dashboard', ...dashboardGuard, dashboardRoutes);
+app.use('/api/admin', adminGuard, adminRoutes);
+
+app.use((req, res) => {
+  res.status(404).json({ error: 'Route not found', path: req.path });
+});
+
+app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+  console.error('[Error]:', err);
+  res.status(err.status || 500).json({ error: err.message || 'Internal server error' });
+});
+
+app.listen(config.port, '0.0.0.0', () => {
+  console.log(`\nBackend running on port ${config.port}`);
+  console.log(`AI service: ${config.aiServiceUrl}`);
+  console.log(`CORS origins: ${config.corsOrigins.join(', ')}\n`);
 });

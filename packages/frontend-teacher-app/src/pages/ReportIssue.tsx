@@ -37,6 +37,10 @@ export default function ReportIssue() {
 
   const [category, setCategory] = useState<IssueCategory | ''>('');
   const [cluster, setCluster] = useState(teacher?.cluster || '');
+  // The teacher's own cluster may not be in the default list; always offer it
+  const clusterOptions = teacher?.cluster && !clusters.includes(teacher.cluster)
+    ? [teacher.cluster, ...clusters]
+    : clusters;
   const [description, setDescription] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isSuccess, setIsSuccess] = useState(false);
@@ -67,7 +71,7 @@ export default function ReportIssue() {
     setIsSubmitting(true);
     
     try {
-      const success = await submitFeedback({
+      const { success } = await submitFeedback({
         teacherId: teacher.id,
         cluster,
         category: category as IssueCategory,
@@ -143,7 +147,7 @@ export default function ReportIssue() {
                 <SelectValue placeholder="Select cluster" />
               </SelectTrigger>
               <SelectContent>
-                {clusters.map((c) => (
+                {clusterOptions.map((c) => (
                   <SelectItem key={c} value={c}>{c}</SelectItem>
                 ))}
               </SelectContent>

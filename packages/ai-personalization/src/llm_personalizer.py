@@ -1,27 +1,17 @@
-import os
-import google.generativeai as genai
-from dotenv import load_dotenv
-from pathlib import Path
-
-current_dir = Path(__file__).parent
-dotenv_path = current_dir.parent.parent.parent / '.env'
-load_dotenv(dotenv_path=dotenv_path)
-
-genai.configure(api_key=os.getenv('GEMINI_API_KEY'))
+import settings
 
 
 class ContentPersonalizer:
     def __init__(self):
-        # Configure generation settings for plain text output
-        generation_config = {
-            "temperature": 0.7,
-            "response_mime_type": "text/plain"  # Force plain text output
-        }
-        self.model = genai.GenerativeModel(
-            'gemini-2.5-flash',
-            generation_config=generation_config
-        )
-    
+        # Created lazily so the service can start without GEMINI_API_KEY
+        self._model = None
+
+    @property
+    def model(self):
+        if self._model is None:
+            self._model = settings.gemini_model(temperature=0.7)
+        return self._model
+
     def personalize_training_module(self, base_module, teacher_profile, cluster_context):
         """
         Use Gemini LLM to adapt training content for teacher's specific needs

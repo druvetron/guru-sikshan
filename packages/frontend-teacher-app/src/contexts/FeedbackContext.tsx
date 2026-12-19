@@ -1,8 +1,24 @@
 import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
 import { useAuth } from './AuthContext';
+import { API_URL, authHeaders, handleUnauthorized } from '@/lib/api';
 
 export type IssueCategory = 'academic' | 'infrastructure' | 'administrative' | 'safety' | 'technology' | 'other';
-export type IssueStatus = 'pending' | 'in_review' | 'resolved' | 'rejected';
+export type IssueStatus = 'pending' | 'in_review' | 'training_assigned' | 'resolved' | 'rejected';
+
+/** Backend stores 'reviewed'; the app shows it as 'in_review'. */
+const toStatus = (s: string): IssueStatus => (s === 'reviewed' ? 'in_review' : s) as IssueStatus;
+
+const toFeedback = (f: any): Feedback => ({
+  id: f.id,
+  teacherId: f.teacherId,
+  cluster: f.cluster,
+  category: f.category as IssueCategory,
+  description: f.description,
+  status: toStatus(f.status),
+  createdAt: new Date(f.createdAt),
+  updatedAt: new Date(f.updatedAt ?? f.createdAt),
+  adminRemarks: f.adminRemarks,
+});
 
 export interface Feedback {
   id: string;
@@ -42,8 +58,6 @@ interface FeedbackContextType {
 
 const FeedbackContext = createContext<FeedbackContextType | undefined>(undefined);
 
-// ⚡ FIX: Use 127.0.0.1 to avoid Mac localhost issues
-const API_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:3000';
 
 export function FeedbackProvider({ children }: { children: ReactNode }) {
   const { teacher, isAuthenticated } = useAuth();
@@ -54,10 +68,8 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
   // Fetch feedbacks when teacher logs in
   useEffect(() => {
     if (isAuthenticated && teacher?.id) {
-      console.log(`👤 Auth Detected for Teacher: ${teacher.id}`);
       refreshFeedbacks();
     } else {
-      console.log('👤 No Auth User detected yet...');
       setFeedbacks([]);
     }
   }, [isAuthenticated, teacher?.id]);
@@ -65,37 +77,19 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
   const refreshFeedbacks = async () => {
     if (!teacher?.id) return;
 
-    console.log(`🔄 Fetching feedbacks from: ${API_URL}/api/teacher/feedback/teacher/${teacher.id}`);
     setIsLoading(true);
     setError(null);
 
     try {
-      const response = await fetch(`${API_URL}/api/teacher/feedback/teacher/${teacher.id}`);
-      console.log(`📡 Response Status: ${response.status}`);
-      
+      const response = await fetch(`${API_URL}/api/teacher/issues`, { headers: authHeaders() });
+      if (handleUnauthorized(response)) return;
       const data = await response.json();
-      console.log('📦 Data received:', data);
 
       if (!response.ok) {
-        throw new Error(data.error || 'Failed to fetch feedbacks');
+        throw new Error(data.error || 'Failed to fetch issues');
       }
 
-      if (data.success && data.feedbacks) {
-        const parsedFeedbacks = data.feedbacks.map((f: any) => ({
-          id: f.id,
-          teacherId: f.teacherId,
-          cluster: f.cluster,
-          category: f.category as IssueCategory,
-          description: f.description,
-          status: f.status as IssueStatus,
-          createdAt: new Date(f.createdAt),
-          updatedAt: new Date(f.updatedAt),
-          adminRemarks: f.adminRemarks,
-        }));
-        
-        setFeedbacks(parsedFeedbacks);
-        console.log(`✅ Loaded ${parsedFeedbacks.length} feedbacks`);
-      }
+      setFeedbacks((data.issues ?? []).map(toFeedback));
     } catch (err) {
       console.error('❌ Error fetching feedbacks:', err);
       setError(err instanceof Error ? err.message : 'Failed to load feedbacks');
@@ -110,51 +104,33 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
       return { success: false };
     }
   
-    console.log('🚀 Submitting Feedback to:', `${API_URL}/api/teacher/feedback`);
     setIsLoading(true);
     setError(null);
-  
+
     try {
-      const response = await fetch(`${API_URL}/api/teacher/feedback`, {
+      const response = await fetch(`${API_URL}/api/teacher/issues`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
+        headers: authHeaders(),
         body: JSON.stringify({
-          teacherId: data.teacherId,
           cluster: data.cluster,
           category: data.category,
           description: data.description,
         }),
       });
-  
+      if (handleUnauthorized(response)) return { success: false };
+
       const result = await response.json();
-      console.log('📤 Submit Result:', result);
-  
-      if (!response.ok) {
-        throw new Error(result.error || 'Failed to submit feedback');
+      if (!response.ok || !result.success || !result.issue) {
+        throw new Error(result.error || 'Failed to submit issue');
       }
-  
-      if (result.success && result.feedback) {
-        const newFeedback: Feedback = {
-          id: result.feedback.id,
-          teacherId: result.feedback.teacherId,
-          cluster: result.feedback.cluster,
-          category: result.feedback.category as IssueCategory,
-          description: result.feedback.description,
-          status: result.feedback.status as IssueStatus,
-          createdAt: new Date(result.feedback.createdAt),
-          updatedAt: new Date(result.feedback.updatedAt),
-          adminRemarks: result.feedback.adminRemarks,
-          aiResponse: result.aiResponse, 
-        };
-  
-        setFeedbacks(prev => [newFeedback, ...prev]);
-        setIsLoading(false);
-        return { success: true, aiResponse: result.aiResponse };
-      }
-  
-      throw new Error('Invalid response from server');
+
+      const newFeedback: Feedback = { ...toFeedback(result.issue), aiResponse: result.aiResponse ?? undefined };
+      // The AI may already have assigned a training, which changes the status
+      if (result.aiResponse) newFeedback.status = 'training_assigned';
+
+      setFeedbacks(prev => [newFeedback, ...prev]);
+      setIsLoading(false);
+      return { success: true, aiResponse: result.aiResponse };
     } catch (err) {
       console.error('❌ Error submitting feedback:', err);
       setError(err instanceof Error ? err.message : 'Failed to submit feedback');
