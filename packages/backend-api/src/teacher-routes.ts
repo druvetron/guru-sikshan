@@ -154,6 +154,7 @@ router.get('/issues/:id/ai-response', ...teacherOnly, async (req: Request, res: 
         sources: teacherSources(answer?.sources, answer?.signals?.cited_sources),
         assigned_module: row ? (row.training_modules?.title || row.training_module || 'Training module') : null,
         suggestion: row?.personalized_content || '',
+        training_id: row?.id || null,
         module_id: row?.module_id || null,
         status: row?.status || null,
       },

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useTraining } from '@/contexts/TrainingContext';
 import { MobileLayout } from '@/components/layout/MobileLayout';
@@ -30,7 +30,7 @@ export default function TrainingDetail() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const { toast } = useToast();
-  const { getTrainingById, updateProgress, submitTrainingFeedback, getFeedbackByTrainingId } = useTraining();
+  const { getTrainingById, updateProgress, submitTrainingFeedback, getFeedbackByTrainingId, isLoading, reload } = useTraining();
   
   const training = getTrainingById(id || '');
   const existingFeedback = getFeedbackByTrainingId(id || '');
@@ -39,6 +39,23 @@ export default function TrainingDetail() {
   const [rating, setRating] = useState(0);
   const [comment, setComment] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  // A training assigned a moment ago (e.g. right after reporting an issue) is not in the list yet
+  const reloaded = useRef(false);
+  useEffect(() => {
+    if (!training && !isLoading && !reloaded.current) {
+      reloaded.current = true;
+      reload();
+    }
+  }, [training, isLoading, reload]);
+
+  if (!training && (isLoading || !reloaded.current)) {
+    return (
+      <MobileLayout showNav={false}>
+        <div className="flex h-screen items-center justify-center text-sm text-muted-foreground">Loading training...</div>
+      </MobileLayout>
+    );
+  }
 
   if (!training) {
     return (
@@ -143,7 +160,7 @@ export default function TrainingDetail() {
               </div>
               
               <h2 className="mb-2 text-xl font-bold text-foreground">{training.title}</h2>
-              <p className="mb-4 text-sm text-muted-foreground">{training.description}</p>
+              <p className="mb-4 whitespace-pre-line text-sm text-muted-foreground">{training.description}</p>
 
               <div className="grid grid-cols-2 gap-4 text-sm">
                 <div className="flex items-center gap-2 text-muted-foreground">

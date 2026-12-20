@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
 import { useAuth } from './AuthContext';
+import { plainAnswer } from '@/lib/plainAnswer';
 import { API_URL, authHeaders, handleUnauthorized } from '@/lib/api';
 
 export type TrainingStatus = 'not_started' | 'in_progress' | 'completed';
@@ -40,6 +41,7 @@ interface TrainingContextType {
   feedbacks: TrainingFeedback[];
   isLoading: boolean;
   getTrainingById: (id: string) => TrainingModule | undefined;
+  reload: () => void;
   updateProgress: (trainingId: string, completedLessons: number) => void;
   submitTrainingFeedback: (trainingId: string, rating: number, comment: string) => Promise<boolean>;
   getFeedbackByTrainingId: (trainingId: string) => TrainingFeedback | undefined;
@@ -65,7 +67,7 @@ function toTraining(t: any): TrainingModule {
   return {
     id: t.id,
     title: t.title,
-    description: t.personalizedContent || t.description || '',
+    description: plainAnswer(t.personalizedContent || t.description || ''),
     category: pretty(t.competencyArea),
     totalLessons: TOTAL_LESSONS,
     completedLessons,
@@ -83,6 +85,8 @@ export function TrainingProvider({ children }: { children: ReactNode }) {
   const [moduleIds, setModuleIds] = useState<Record<string, string | null>>({});
   const [feedbacks, setFeedbacks] = useState<TrainingFeedback[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [reloadKey, setReloadKey] = useState(0);
+  const reload = () => setReloadKey((k) => k + 1);
 
   const feedbackKey = teacher ? `trainingFeedbacks:${teacher.id}` : '';
 
@@ -110,7 +114,7 @@ export function TrainingProvider({ children }: { children: ReactNode }) {
     // Submitted ratings are remembered locally so the UI can show "already rated"
     const stored = localStorage.getItem(`trainingFeedbacks:${teacher.id}`);
     setFeedbacks(stored ? JSON.parse(stored).map((f: any) => ({ ...f, submittedAt: new Date(f.submittedAt) })) : []);
-  }, [isAuthenticated, teacher?.id]);
+  }, [isAuthenticated, teacher?.id, reloadKey]);
 
   const getTrainingById = (id: string) => trainings.find(t => t.id === id);
 
@@ -167,6 +171,7 @@ export function TrainingProvider({ children }: { children: ReactNode }) {
       feedbacks,
       isLoading,
       getTrainingById,
+      reload,
       updateProgress,
       submitTrainingFeedback,
       getFeedbackByTrainingId,

@@ -514,7 +514,8 @@ Rules:
   education" vs "life skills"). If the context covers the same idea, answer from it, and say briefly
   if something the question asks for is not in the context.
 - Cite the passages you use with their numbers, like [1] or [2][3].
-- Keep it practical and under 180 words. Plain text, short paragraphs or a short list.
+- Keep it practical and under 180 words. Plain text only: no markdown, no ** or #.
+  Use short paragraphs, or a short list with one item per line starting with "- ".
 - Only if nothing in the context helps answer the question, reply with exactly this sentence and
   nothing else:
 {INSUFFICIENT_ANSWER}

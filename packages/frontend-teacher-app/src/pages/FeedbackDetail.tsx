@@ -9,6 +9,7 @@ import { CategoryBadge } from '@/components/ui/category-badge';
 import { ArrowLeft, MapPin, Calendar, Sparkles, PlayCircle, MessageSquareText, Info, BookOpen } from 'lucide-react';
 import { format } from 'date-fns';
 import { API_URL, authHeaders } from '@/lib/api';
+import { plainAnswer } from '@/lib/plainAnswer';
 
 /** [document, sorted unique pages] for the "From" list */
 function groupSources(sources: { document: string; pageStart: number | null }[]): [string, number[]][] {
@@ -88,7 +89,7 @@ export default function FeedbackDetail() {
             ) : (
               <>
                 <p className="whitespace-pre-wrap text-sm leading-relaxed text-foreground">
-                  {aiResponse.answer.replace(/\s?\[(\d+)\]/g, '')}
+                  {plainAnswer(aiResponse.answer)}
                 </p>
                 {aiResponse.sources?.length > 0 && (
                   <div className="border-t border-emerald-200/70 pt-2 text-xs text-muted-foreground">
@@ -121,7 +122,7 @@ export default function FeedbackDetail() {
               <p className="text-sm text-foreground font-medium">{aiResponse.assigned_module}</p>
               <Button
                 className="w-full bg-blue-600 hover:bg-blue-700 text-white"
-                onClick={() => navigate(`/training/demo-module?feedbackId=${id}`)}
+                onClick={() => navigate(aiResponse.training_id ? `/training/${aiResponse.training_id}` : '/training')}
               >
                 <PlayCircle className="mr-2 h-4 w-4" />
                 Start Training Module
