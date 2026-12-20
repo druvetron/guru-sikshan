@@ -1,7 +1,7 @@
 """
 app.py: Guru-Sikshan AI Personalization Service (Flask, port 5001)
 
-No RAGFlow. Gemini is the only LLM; Supabase is the only data store.
+using Gemini  LLM; Supabase is the only data store.
 
 Blueprints / routes
   /health
