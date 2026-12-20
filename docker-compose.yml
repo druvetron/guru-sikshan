@@ -1,16 +1,64 @@
+# Guru-Sikshan full stack. Data lives in Supabase: either Supabase Cloud, or a
+# local Supabase started with `supabase start` (then set
+# SUPABASE_URL=http://host.docker.internal:54321 in .env). Copy .env.example to .env first.
 services:
-  postgres:
-    image: postgres:15-alpine
+  ai-personalization:
+    build:
+      context: ./packages/ai-personalization
+    container_name: guru-ai-service
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    env_file: .env
     environment:
-      POSTGRES_DB: ${POSTGRES_DB}
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-    ports: 
-    - "${POSTGRES_PORT}:5432"
-    volumes: [pgdata:/var/lib/postgresql/data]
-  redis:
-    image: redis:7-alpine
-    ports: 
-    - "${REDIS_PORT}:6379"
-volumes:
-  pgdata:
+      - FLASK_HOST=0.0.0.0
+      - FLASK_PORT=5001
+    ports:
+      - "5001:5001"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:5001/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  backend-api:
+    build:
+      context: ./packages/backend-api
+    container_name: guru-backend
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    env_file: .env
+    environment:
+      - AI_SERVICE_URL=http://ai-personalization:5001
+      - NODE_ENV=production
+      - PORT=3000
+    ports:
+      - "${BACKEND_PORT:-3000}:3000"
+    restart: unless-stopped
+    depends_on:
+      - ai-personalization
+
+  frontend-dashboard:
+    build:
+      context: ./packages/frontend-dashboard
+      args:
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:3000}
+    container_name: guru-dashboard
+    ports:
+      - "5173:80"
+    restart: unless-stopped
+    depends_on:
+      - backend-api
+
+  frontend-teacher-app:
+    build:
+      context: ./packages/frontend-teacher-app
+      args:
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:3000}
+    container_name: guru-teacher-app
+    ports:
+      - "8080:80"
+    restart: unless-stopped
+    depends_on:
+      - backend-api

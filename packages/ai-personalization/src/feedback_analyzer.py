@@ -1,23 +1,19 @@
 import re
 from typing import List, Dict
 from supabase_client import db
-from ml_engine import analyzer
 
 class FeedbackAnalyzer:
-    """Analyzes teacher feedback to identify competency gaps"""
+    """Analyzes teacher-reported issues (table: issues) to identify competency gaps"""
     
     def __init__(self):
-        # Load issue-to-competency mappings from database
+        self.mappings: List[Dict] = []
+
+    def reload_mappings(self) -> None:
         self.mappings = self._load_mappings()
     
     def _load_mappings(self) -> List[Dict]:
         """Load issue keyword mappings from database"""
-        try:
-            response = db.client.table('issue_competency_mapping').select('*').execute()
-            return response.data
-        except Exception as e:
-            print(f"Error loading mappings: {e}")
-            return []
+        return db.get_issue_competency_mappings()
     
     def analyze_teacher_feedback(self, teacher_id: str) -> Dict:
         """
@@ -33,17 +29,7 @@ class FeedbackAnalyzer:
             }
         """
         # Fetch all feedback from this teacher
-        try:
-            response = db.client.table('feedback')\
-                .select('*')\
-                .eq('teacher_id', teacher_id)\
-                .order('created_at', desc=True)\
-                .execute()
-            
-            feedback_items = response.data
-        except Exception as e:
-            print(f"Error fetching feedback: {e}")
-            return {'error': str(e)}
+        feedback_items = db.get_teacher_issues(teacher_id)
         
         if not feedback_items:
             return {
@@ -107,15 +93,7 @@ class FeedbackAnalyzer:
         """
         Analyze all feedback from a cluster to identify common issues
         """
-        try:
-            response = db.client.table('feedback')\
-                .select('*')\
-                .eq('cluster', cluster_id)\
-                .execute()
-            
-            feedback_items = response.data
-        except Exception as e:
-            return {'error': str(e)}
+        feedback_items = db.get_cluster_issues(cluster_id)
         
         if not feedback_items:
             return {
@@ -158,7 +136,9 @@ class FeedbackAnalyzer:
         Returns: {'competency_area': confidence_score}
         """
         matched_gaps = {}
-        
+        if not self.mappings:
+            self.reload_mappings()
+
         for mapping in self.mappings:
             keyword = mapping['issue_keyword'].lower()
             

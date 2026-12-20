@@ -8,8 +8,7 @@ import { StatusBadge } from '@/components/ui/status-badge';
 import { CategoryBadge } from '@/components/ui/category-badge';
 import { ArrowLeft, MapPin, Calendar, Sparkles, PlayCircle } from 'lucide-react';
 import { format } from 'date-fns';
-
-const API_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:3000';
+import { API_URL, authHeaders } from '@/lib/api';
 
 export default function FeedbackDetail() {
   const { id } = useParams<{ id: string }>();
@@ -27,26 +26,18 @@ export default function FeedbackDetail() {
   const fetchAIResponse = async (feedbackId: string) => {
     setLoadingAI(true);
     try {
-      const response = await fetch(`${API_URL}/api/teacher/feedback/${feedbackId}/ai-response`);
-      
+      const response = await fetch(`${API_URL}/api/teacher/issues/${feedbackId}/ai-response`, {
+        headers: authHeaders(),
+      });
       if (response.ok) {
         const data = await response.json();
-        if (data.success && data.aiResponse) {
-          setAiResponse(data.aiResponse);
-          return; // ✅ Found real data, exit.
-        }
+        setAiResponse(data.aiResponse ?? null);
       }
     } catch (error) {
-      console.warn('API fetch failed, falling back to demo data:', error);
+      console.warn('Could not load the recommended training:', error);
     } finally {
       setLoadingAI(false);
     }
-
-    // 🛡️ DEMO FALLBACK: If API failed or no data found, show this Mock Data!
-    setAiResponse({
-      assigned_module: "Classroom Management Basics",
-      suggestion: "To address the noise levels, we recommend the standard classroom management module."
-    });
   };
 
   if (!feedback) return null;
@@ -79,13 +70,18 @@ export default function FeedbackDetail() {
           <CardContent className="space-y-4">
             {loadingAI ? (
               <div className="text-sm text-muted-foreground">Finding best module...</div>
+            ) : !aiResponse ? (
+              <div className="text-sm text-muted-foreground">
+                No training has been assigned for this issue yet. Check back later.
+              </div>
             ) : (
               <>
                 <p className="text-sm text-foreground font-medium">
-                  {aiResponse?.assigned_module || "Classroom Management Basics"}
+                  {aiResponse.assigned_module}
                 </p>
                 <p className="text-xs text-muted-foreground">
-                  Based on your report ("{feedback.description.substring(0, 30)}..."), this module is recommended.
+                  {aiResponse.suggestion ||
+                    `Based on your report ("${feedback.description.substring(0, 30)}..."), this module is recommended.`}
                 </p>
                 
                 {/* 🚀 THE BUTTON (Updated to pass feedbackId) */}

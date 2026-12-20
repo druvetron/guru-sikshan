@@ -1,23 +1,28 @@
 {
   "name": "backend-api",
   "version": "1.0.0",
-  "main": "index.js",
+  "main": "dist/index.js",
   "license": "MIT",
   "private": true,
   "dependencies": {
-    "@supabase/supabase-js": "^2.90.1",
+    "@supabase/supabase-js": "^2.93.3",
+    "@types/bcrypt": "^6.0.0",
+    "@types/ws": "^8.18.2",
     "bcrypt": "^6.0.0",
-    "cors": "^2.8.5",
+    "cors": "^2.8.6",
     "dotenv": "^17.2.3",
     "express": "^5.2.1",
-    "node-fetch": "^3.3.2",
-    "pg": "^8.17.1"
+    "jsonwebtoken": "^9.0.3",
+    "multer": "^2.1.1",
+    "unpdf": "^3.1.0",
+    "ws": "^8.21.0"
   },
   "devDependencies": {
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/multer": "^2.1.0",
     "@types/node": "^25.0.9",
-    "@types/pg": "^8.16.0",
     "nodemon": "^3.1.11",
     "ts-node": "^10.9.2",
     "tsx": "^4.21.0",
@@ -27,7 +32,9 @@
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
     "start": "node dist/index.js",
-    "prod": "yarn clean && yarn build && yarn start",
-    "clean": "rm -rf dist"
-  }
+    "typecheck": "tsc --noEmit",
+    "clean": "rm -rf dist",
+    "create-user": "tsx scripts/create-user.ts"
+  },
+  "type": "module"
 }

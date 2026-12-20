@@ -148,7 +148,7 @@ export default function Login() {
           </form>
 
           <p className="mt-4 text-center text-xs text-muted-foreground">
-            Use any email and password (min 4 chars) to login
+            Use the email and password given by your DIET admin
           </p>
         </CardContent>
       </Card>

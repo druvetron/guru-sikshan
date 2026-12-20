@@ -1,7 +1,10 @@
-FROM node:20-alpine
+FROM node:22-alpine
 WORKDIR /app
-COPY package*.json yarn.lock ./
-RUN yarn install --frozen-lockfile --production
-COPY src/ ./src/
-EXPOSE 3000
-CMD ["yarn", "start"]
+
+COPY package.json package-lock.json ./
+RUN npm ci
+
+COPY . .
+RUN npm run build
+
+CMD ["node", "dist/index.js"]

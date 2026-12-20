@@ -144,6 +144,7 @@ function StatusIndicator({ status }: { status: string }) {
   const config = {
     pending: { color: 'bg-amber-500', label: 'Pending' },
     in_review: { color: 'bg-blue-500', label: 'In Review' },
+    training_assigned: { color: 'bg-purple-500', label: 'Training Assigned' },
     resolved: { color: 'bg-emerald-500', label: 'Resolved' },
     rejected: { color: 'bg-destructive', label: 'Rejected' },
   }[status] || { color: 'bg-muted', label: status };

@@ -1,4 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
+import { useAuth } from './AuthContext';
+import { API_URL, authHeaders, handleUnauthorized } from '@/lib/api';
 
 export type TrainingStatus = 'not_started' | 'in_progress' | 'completed';
 
@@ -48,141 +50,111 @@ interface TrainingContextType {
 
 const TrainingContext = createContext<TrainingContextType | undefined>(undefined);
 
-const MOCK_MATERIALS: TrainingMaterial[] = [
-  { id: '1', name: 'Course Introduction.pdf', type: 'pdf', size: '2.4 MB', downloadUrl: '#' },
-  { id: '2', name: 'Lesson Slides.pptx', type: 'presentation', size: '5.1 MB', downloadUrl: '#' },
-  { id: '3', name: 'Supplementary Reading.docx', type: 'document', size: '1.2 MB', downloadUrl: '#' },
-];
+const TOTAL_LESSONS = 10; // progress is stored as a percentage; shown as 10 steps
+const DUE_DAYS = 14;
 
-const MOCK_TRAININGS: TrainingModule[] = [
-  {
-    id: '1',
-    title: 'Digital Classroom Management',
-    description: 'Learn effective strategies for managing a digital classroom environment, including student engagement techniques, online tools, and best practices for virtual teaching.',
-    category: 'Technology',
-    totalLessons: 8,
-    completedLessons: 5,
-    status: 'in_progress',
-    dueDate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-    assignedAt: new Date(Date.now() - 14 * 24 * 60 * 60 * 1000),
-    materials: MOCK_MATERIALS,
-  },
-  {
-    id: '2',
-    title: 'Inclusive Education Practices',
-    description: 'Comprehensive training on creating an inclusive learning environment for students with diverse needs and backgrounds.',
-    category: 'Pedagogy',
-    totalLessons: 12,
-    completedLessons: 0,
-    status: 'not_started',
-    dueDate: new Date(Date.now() + 21 * 24 * 60 * 60 * 1000),
-    assignedAt: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000),
-    materials: [
-      { id: '4', name: 'Inclusive Education Guide.pdf', type: 'pdf', size: '3.8 MB', downloadUrl: '#' },
-      { id: '5', name: 'Case Studies.pdf', type: 'pdf', size: '2.1 MB', downloadUrl: '#' },
-    ],
-  },
-  {
-    id: '3',
-    title: 'Student Assessment Methods',
-    description: 'Modern approaches to student assessment, including formative assessment techniques, rubric development, and data-driven instruction.',
-    category: 'Assessment',
-    totalLessons: 6,
-    completedLessons: 6,
-    status: 'completed',
-    dueDate: new Date(Date.now() - 5 * 24 * 60 * 60 * 1000),
-    assignedAt: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000),
-    completedAt: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000),
-    materials: [
-      { id: '6', name: 'Assessment Toolkit.pdf', type: 'pdf', size: '4.2 MB', downloadUrl: '#' },
-    ],
-  },
-  {
-    id: '4',
-    title: 'Child Safety & Wellbeing',
-    description: 'Essential training on child protection policies, identifying signs of distress, and creating a safe learning environment.',
-    category: 'Safety',
-    totalLessons: 10,
-    completedLessons: 3,
-    status: 'in_progress',
-    dueDate: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000),
-    assignedAt: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000),
-    materials: MOCK_MATERIALS,
-  },
-];
+const pretty = (s?: string | null) =>
+  s ? s.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()) : 'General';
+
+function toTraining(t: any): TrainingModule {
+  const pct = Math.max(0, Math.min(100, Number(t.completionPercentage) || 0));
+  const completedLessons = Math.round((pct / 100) * TOTAL_LESSONS);
+  const status: TrainingStatus =
+    pct >= 100 || t.status === 'completed' ? 'completed' : pct > 0 ? 'in_progress' : 'not_started';
+  const assignedAt = new Date(t.createdAt);
+  return {
+    id: t.id,
+    title: t.title,
+    description: t.personalizedContent || t.description || '',
+    category: pretty(t.competencyArea),
+    totalLessons: TOTAL_LESSONS,
+    completedLessons,
+    status,
+    dueDate: new Date(assignedAt.getTime() + DUE_DAYS * 24 * 60 * 60 * 1000),
+    assignedAt,
+    completedAt: status === 'completed' ? new Date() : undefined,
+    materials: [],
+  };
+}
 
 export function TrainingProvider({ children }: { children: ReactNode }) {
+  const { teacher, isAuthenticated } = useAuth();
   const [trainings, setTrainings] = useState<TrainingModule[]>([]);
+  const [moduleIds, setModuleIds] = useState<Record<string, string | null>>({});
   const [feedbacks, setFeedbacks] = useState<TrainingFeedback[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
+  const feedbackKey = teacher ? `trainingFeedbacks:${teacher.id}` : '';
+
   useEffect(() => {
-    const storedTrainings = localStorage.getItem('trainings');
-    const storedFeedbacks = localStorage.getItem('trainingFeedbacks');
-    
-    if (storedTrainings) {
-      const parsed = JSON.parse(storedTrainings);
-      setTrainings(parsed.map((t: any) => ({
-        ...t,
-        dueDate: new Date(t.dueDate),
-        assignedAt: new Date(t.assignedAt),
-        completedAt: t.completedAt ? new Date(t.completedAt) : undefined,
-      })));
-    } else {
-      setTrainings(MOCK_TRAININGS);
-      localStorage.setItem('trainings', JSON.stringify(MOCK_TRAININGS));
+    if (!isAuthenticated || !teacher) {
+      setTrainings([]);
+      setFeedbacks([]);
+      setIsLoading(false);
+      return;
     }
 
-    if (storedFeedbacks) {
-      const parsed = JSON.parse(storedFeedbacks);
-      setFeedbacks(parsed.map((f: any) => ({
-        ...f,
-        submittedAt: new Date(f.submittedAt),
-      })));
-    }
+    setIsLoading(true);
+    fetch(`${API_URL}/api/teacher/trainings`, { headers: authHeaders() })
+      .then(async (res) => {
+        if (handleUnauthorized(res)) return;
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to load trainings');
+        const rows = data.trainings ?? [];
+        setTrainings(rows.map(toTraining));
+        setModuleIds(Object.fromEntries(rows.map((r: any) => [r.id, r.moduleId ?? null])));
+      })
+      .catch((err) => console.error('Error loading trainings:', err))
+      .finally(() => setIsLoading(false));
 
-    setIsLoading(false);
-  }, []);
+    // Submitted ratings are remembered locally so the UI can show "already rated"
+    const stored = localStorage.getItem(`trainingFeedbacks:${teacher.id}`);
+    setFeedbacks(stored ? JSON.parse(stored).map((f: any) => ({ ...f, submittedAt: new Date(f.submittedAt) })) : []);
+  }, [isAuthenticated, teacher?.id]);
 
   const getTrainingById = (id: string) => trainings.find(t => t.id === id);
 
   const updateProgress = (trainingId: string, completedLessons: number) => {
-    const updated = trainings.map(t => {
-      if (t.id === trainingId) {
-        const newStatus: TrainingStatus = 
-          completedLessons === 0 ? 'not_started' :
-          completedLessons >= t.totalLessons ? 'completed' : 'in_progress';
-        
-        return {
-          ...t,
-          completedLessons: Math.min(completedLessons, t.totalLessons),
-          status: newStatus,
-          completedAt: newStatus === 'completed' ? new Date() : undefined,
-        };
-      }
-      return t;
-    });
-    setTrainings(updated);
-    localStorage.setItem('trainings', JSON.stringify(updated));
+    const training = trainings.find(t => t.id === trainingId);
+    if (!training) return;
+    const clamped = Math.max(0, Math.min(completedLessons, training.totalLessons));
+    const pct = Math.round((clamped / training.totalLessons) * 100);
+    const newStatus: TrainingStatus = clamped === 0 ? 'not_started' : clamped >= training.totalLessons ? 'completed' : 'in_progress';
+
+    setTrainings(prev => prev.map(t => t.id === trainingId
+      ? { ...t, completedLessons: clamped, status: newStatus, completedAt: newStatus === 'completed' ? new Date() : undefined }
+      : t));
+
+    fetch(`${API_URL}/api/teacher/trainings/${trainingId}/progress`, {
+      method: 'PATCH',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        completionPercentage: pct,
+        status: newStatus === 'not_started' ? 'assigned' : newStatus,
+      }),
+    }).then(handleUnauthorized).catch((err) => console.error('Error saving progress:', err));
   };
 
   const submitTrainingFeedback = async (trainingId: string, rating: number, comment: string): Promise<boolean> => {
-    await new Promise(resolve => setTimeout(resolve, 1000));
-    
-    const newFeedback: TrainingFeedback = {
-      id: Date.now().toString(),
-      trainingId,
-      rating,
-      comment,
-      submittedAt: new Date(),
-    };
-    
+    const res = await fetch(`${API_URL}/api/teacher/training-feedback`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        assignmentId: trainingId,
+        moduleId: moduleIds[trainingId] ?? null,
+        rating,
+        comment,
+        wasHelpful: rating >= 3,
+      }),
+    });
+    if (handleUnauthorized(res) || !res.ok) return false;
+
+    const newFeedback: TrainingFeedback = { id: Date.now().toString(), trainingId, rating, comment, submittedAt: new Date() };
     const updated = [...feedbacks, newFeedback];
     setFeedbacks(updated);
-    localStorage.setItem('trainingFeedbacks', JSON.stringify(updated));
+    if (feedbackKey) localStorage.setItem(feedbackKey, JSON.stringify(updated));
     return true;
   };
-
   const getFeedbackByTrainingId = (trainingId: string) => feedbacks.find(f => f.trainingId === trainingId);
 
   const notStartedCount = trainings.filter(t => t.status === 'not_started').length;

@@ -1,23 +1,93 @@
-import { Router } from 'express';
+/**
+ * Dashboard Management Routes 
+ *
+ * Handles:
+ * - Issue management (list, update, delete)
+ * - Dashboard statistics
+ * - Teacher listings
+ * - Training modules CRUD + file upload (Supabase Storage, PDF text extraction)
+ * - Training feedback endpoints
+ * - Lesson plans (generation is proxied to the AI service, Gemini-only)
+ *
+ * Security:
+ * - All routes require JWT authentication
+ * - Module write operations require admin+ role
+ */
+
+import { Router, Request, Response } from 'express';
+import multer from 'multer';
 import { supabase } from './supabaseClient.js';
+import { config } from './config.js';
+import { requireAuth, requireAdminOrHigher, getUser } from './auth.js';
 
 const router = Router();
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 100 * 1024 * 1024 } });
 
-// ==================== DASHBOARD ENDPOINTS ====================
+// Helper: Convert Supabase row to module object
+function rowToModule(m: any) {
+  return {
+    id: m.id,
+    title: m.title,
+    description: m.description || '',
+    competencyArea: m.competency_area || null,
+    moduleType: m.module_type || 'student_textbook',
+    moduleSubtype: m.module_subtype || null,
+    teacherMaterialType: m.teacher_material_type || null,
+    textbookType: m.textbook_type || null,
+    intendedUse: m.intended_use || null,
+    audience: m.audience || 'student',
+    audienceTags: m.audience_tags || [],
+    resourceFormat: m.resource_format || 'pdf',
+    sourceOrg: m.source_org || 'NCERT',
+    sourcePlatform: m.source_platform || null,
+    sourceUrl: m.source_url || null,
+    educationLevel: m.education_level || null,
+    classGrades: m.class_grades || [],
+    subjectAreas: m.subject_areas || [],
+    stateCodes: m.state_codes || [],
+    board: m.board || null,
+    programTags: m.program_tags || [],
+    mediumTags: m.medium_tags || [],
+    language: m.language || 'English',
+    tags: m.tags || [],
+    fullContent: m.full_content || '',
+    moduleSource: m.module_source || m.source_org || 'ADMIN_DASHBOARD',
+    targetClusters: m.target_clusters || [],
+    contextualMetadata: m.contextual_metadata || {},
+    pdfStoragePath: m.pdf_storage_path || null,
+    isNcert: m.is_ncert ?? false,
+    isStateSpecific: m.is_state_specific ?? false,
+    fileName: m.file_name || null,
+    fileSizeBytes: m.file_size_bytes || null,
+    editionLabel: m.edition_label || null,
+    publicationYear: m.publication_year || null,
+    versionLabel: m.version_label || null,
+    status: m.status || 'draft',
+    uploaderAdminId: m.uploader_admin_id || null,
+    createdAt: m.created_at,
+    updatedAt: m.updated_at,
+  };
+}
 
-// Get all feedback (for admin dashboard)
-router.get('/feedback/all', async (req, res) => {
-  const { status, cluster, limit = 50, offset = 0 } = req.query;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issues Endpoints (AUTHENTICATED)
+// ─────────────────────────────────────────────────────────────────────────────
+
+router.get('/issues/all', requireAuth(), async (req: Request, res: Response) => {
+  const { status, cluster, limit = '50', offset = '0' } = req.query;
 
   try {
     let query = supabase
-      .from('feedback')
+      .from('issues')
       .select('*, teachers!inner(name, email, employee_id)', { count: 'exact' })
       .order('created_at', { ascending: false })
       .range(Number(offset), Number(offset) + Number(limit) - 1);
 
-    if (status) {
-      query = query.eq('status', status);
+    const normalizedStatus = status === 'in_review' ? 'reviewed' : (status as string | undefined);
+
+    if (normalizedStatus) {
+      query = query.eq('status', normalizedStatus);
     }
 
     if (cluster) {
@@ -26,11 +96,9 @@ router.get('/feedback/all', async (req, res) => {
 
     const { data, error, count } = await query;
 
-    if (error) {
-      throw error;
-    }
+    if (error) throw error;
 
-    const feedbacks = data.map(item => ({
+    const issues = (data || []).map((item: any) => ({
       id: item.id,
       teacherId: item.teacher_id,
       teacherName: item.teachers.name,
@@ -47,29 +115,28 @@ router.get('/feedback/all', async (req, res) => {
 
     res.json({
       success: true,
-      feedbacks,
-      total: count,
-      limit: Number(limit),
-      offset: Number(offset),
+      data: { issues, total: count, limit: Number(limit), offset: Number(offset) }
     });
   } catch (error) {
-    console.error('Get all feedback error:', error);
-    res.status(500).json({ error: 'Internal server error' });
+    console.error('Get all issues error:', error);
+    res.status(500).json({ success: false, error: 'Internal server error' });
   }
 });
 
-// Update feedback status (admin action)
-router.patch('/feedback/:id/status', async (req, res) => {
+router.patch('/issues/:id/status', requireAuth(), requireAdminOrHigher(), async (req: Request, res: Response) => {
   const { id } = req.params;
-  const { status, adminRemarks } = req.body;
+  const { status, adminRemarks } = req.body as { status?: string; adminRemarks?: string };
 
-  if (!status || !['pending', 'in_review', 'resolved', 'rejected'].includes(status)) {
-    return res.status(400).json({ error: 'Invalid status' });
+  const normalizedStatus = status === 'in_review' ? 'reviewed' : status;
+  const allowed = ['pending', 'reviewed', 'resolved', 'training_assigned'] as const;
+
+  if (!normalizedStatus || !allowed.includes(normalizedStatus as any)) {
+    return res.status(400).json({ success: false, error: 'Invalid status' });
   }
 
   try {
     const updateData: any = {
-      status,
+      status: normalizedStatus,
       updated_at: new Date().toISOString(),
     };
 
@@ -78,87 +145,139 @@ router.patch('/feedback/:id/status', async (req, res) => {
     }
 
     const { data, error } = await supabase
-      .from('feedback')
+      .from('issues')
       .update(updateData)
       .eq('id', id)
       .select()
       .single();
 
-    if (error) {
-      throw error;
-    }
+    if (error) throw error;
 
     res.json({
       success: true,
-      feedback: {
-        id: data.id,
-        teacherId: data.teacher_id,
-        cluster: data.cluster,
-        category: data.category,
-        description: data.description,
-        status: data.status,
-        createdAt: data.created_at,
-        updatedAt: data.updated_at,
-        adminRemarks: data.admin_remarks,
-      },
+      message: 'Issue status updated',
+      data: {
+        issue: {
+          id: data.id,
+          teacherId: data.teacher_id,
+          cluster: data.cluster,
+          category: data.category,
+          description: data.description,
+          status: data.status,
+          createdAt: data.created_at,
+          updatedAt: data.updated_at,
+          adminRemarks: data.admin_remarks,
+        }
+      }
     });
   } catch (error) {
-    console.error('Update feedback status error:', error);
-    res.status(500).json({ error: 'Internal server error' });
+    console.error('Update issue status error:', error);
+    res.status(500).json({ success: false, error: 'Internal server error' });
   }
 });
 
-// Get dashboard statistics
-router.get('/stats', async (req, res) => {
-  try {
-    const { data: allFeedback, error } = await supabase
-      .from('feedback')
-      .select('status, category, cluster');
+router.delete('/issues/:id', requireAuth(), requireAdminOrHigher(), async (req: Request, res: Response) => {
+  const { id } = req.params;
 
-    if (error) {
-      throw error;
+  try {
+    const { data: issue, error: fetchError } = await supabase
+      .from('issues')
+      .select('status')
+      .eq('id', id)
+      .single();
+
+    if (fetchError || !issue) {
+      return res.status(404).json({ success: false, error: 'Issue not found' });
     }
 
+    if (issue.status !== 'resolved') {
+      return res.status(400).json({ success: false, error: 'Only resolved issues can be deleted' });
+    }
+
+    console.log(`[Backend] Deleting issue ${id} and related records...`);
+
+    const { error: aiError } = await supabase
+      .from('ai_responses')
+      .delete()
+      .eq('issue_id', id);
+
+    if (!aiError) console.log('  [Backend] Deleted related ai_responses');
+
+    const { error: trainingUpdateError } = await supabase
+      .from('personalized_training')
+      .update({ issue_id: null })
+      .eq('issue_id', id);
+
+    if (!trainingUpdateError) console.log('  [Backend] Unlinked personalized_training from issue');
+
+    const { error: issueError } = await supabase
+      .from('issues')
+      .delete()
+      .eq('id', id);
+
+    if (issueError) throw issueError;
+
+    console.log('[Backend] Issue deleted successfully (training preserved)');
+    res.json({ success: true, message: 'Issue deleted successfully. Related training records have been preserved.', data: null });
+  } catch (error) {
+    console.error('[Backend] Delete issue error:', error);
+    res.status(500).json({ success: false, error: 'Internal server error', details: error instanceof Error ? error.message : 'Unknown error' });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Dashboard Statistics (AUTHENTICATED)
+// ─────────────────────────────────────────────────────────────────────────────
+
+router.get('/stats', requireAuth(), async (req: Request, res: Response) => {
+  try {
+    const { data: allIssues, error } = await supabase
+      .from('issues')
+      .select('status, category, cluster');
+
+    if (error) throw error;
+
     const stats = {
-      total: allFeedback.length,
+      total: allIssues.length,
       byStatus: {
-        pending: allFeedback.filter(f => f.status === 'pending').length,
-        inReview: allFeedback.filter(f => f.status === 'in_review').length,
-        resolved: allFeedback.filter(f => f.status === 'resolved').length,
-        rejected: allFeedback.filter(f => f.status === 'rejected').length,
+        pending: allIssues.filter(i => i.status === 'pending').length,
+        inReview: allIssues.filter(i => i.status === 'reviewed').length,
+        resolved: allIssues.filter(i => i.status === 'resolved').length,
+        rejected: 0,
       },
       byCategory: {
-        academic: allFeedback.filter(f => f.category === 'academic').length,
-        infrastructure: allFeedback.filter(f => f.category === 'infrastructure').length,
-        administrative: allFeedback.filter(f => f.category === 'administrative').length,
-        safety: allFeedback.filter(f => f.category === 'safety').length,
-        technology: allFeedback.filter(f => f.category === 'technology').length,
-        other: allFeedback.filter(f => f.category === 'other').length,
+        academic: allIssues.filter(i => i.category === 'academic').length,
+        infrastructure: allIssues.filter(i => i.category === 'infrastructure').length,
+        administrative: allIssues.filter(i => i.category === 'administrative').length,
+        safety: allIssues.filter(i => i.category === 'safety').length,
+        technology: allIssues.filter(i => i.category === 'technology').length,
+        other: allIssues.filter(i => i.category === 'other').length,
       },
-      byClusters: allFeedback.reduce((acc, f) => {
-        acc[f.cluster] = (acc[f.cluster] || 0) + 1;
+      byClusters: allIssues.reduce((acc, i) => {
+        acc[i.cluster] = (acc[i.cluster] || 0) + 1;
         return acc;
       }, {} as Record<string, number>),
     };
 
-    res.json({ success: true, stats });
+    res.json({ success: true, data: { stats } });
   } catch (error) {
     console.error('Get stats error:', error);
-    res.status(500).json({ error: 'Internal server error' });
+    res.status(500).json({ success: false, error: 'Internal server error' });
   }
 });
 
-// Get all teachers (for dashboard)
-router.get('/teachers', async (req, res) => {
+// ─────────────────────────────────────────────────────────────────────────────
+// Teachers Endpoints (AUTHENTICATED)
+// ─────────────────────────────────────────────────────────────────────────────
+
+router.get('/teachers', requireAuth(), async (req: Request, res: Response) => {
   try {
     const { data, error } = await supabase
       .from('teachers')
       .select('id, name, email, cluster, employee_id, created_at')
       .order('name');
 
-    if (error) {
-      throw error;
-    }
+    if (error) throw error;
 
     const teachers = data.map(t => ({
       id: t.id,
@@ -169,11 +288,678 @@ router.get('/teachers', async (req, res) => {
       createdAt: t.created_at,
     }));
 
-    res.json({ success: true, teachers });
+    res.json({ success: true, data: { teachers } });
   } catch (error) {
     console.error('Get teachers error:', error);
-    res.status(500).json({ error: 'Internal server error' });
+    res.status(500).json({ success: false, error: 'Internal server error' });
   }
 });
+
+router.get('/clusters', requireAuth(), async (req: Request, res: Response) => {
+  try {
+    const { data, error } = await supabase
+      .from('teachers')
+      .select('cluster')
+      .order('cluster');
+
+    if (error) throw error;
+
+    const uniqueClusters = [...new Set(data.map(t => t.cluster))];
+
+    res.json({ success: true, data: { clusters: uniqueClusters, count: uniqueClusters.length } });
+  } catch (error) {
+    console.error('Get clusters error:', error);
+    res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Training Modules Endpoints (AUTHENTICATED, ADMIN+ FOR WRITES)
+// ─────────────────────────────────────────────────────────────────────────────
+
+router.get('/modules', requireAuth(), async (req: Request, res: Response) => {
+  try {
+    const { data, error } = await supabase
+      .from('training_modules')
+      .select('*')
+      .order('created_at', { ascending: false });
+
+    if (error) throw error;
+
+    const modules = (data || []).map(rowToModule);
+
+    res.json({ success: true, data: { modules } });
+  } catch (error) {
+    console.error('Get modules error:', error);
+    res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+});
+
+router.post('/modules', requireAuth(), requireAdminOrHigher(), async (req: Request, res: Response) => {
+  const {
+    title, description, competencyArea, moduleType, audience, resourceFormat,
+    sourceOrg, sourcePlatform, educationLevel, classGrades, subjectAreas,
+    stateCodes, board, programTags, language, tags, fullContent, targetClusters,
+    contextualMetadata, isNcert, isStateSpecific, fileName, fileSizeBytes, status
+  } = req.body;
+
+  if (!title) {
+    return res.status(400).json({ success: false, error: 'Title is required' });
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('training_modules')
+      .insert({
+        title,
+        description,
+        competency_area: competencyArea || null,
+        module_type: moduleType || 'student_textbook',
+        audience: audience || 'student',
+        resource_format: resourceFormat || 'pdf',
+        source_org: sourceOrg || 'NCERT',
+        source_platform: sourcePlatform || 'ePathshala',
+        education_level: educationLevel || null,
+        class_grades: classGrades || [],
+        subject_areas: subjectAreas || [],
+        state_codes: stateCodes || [],
+        board: board || null,
+        program_tags: programTags || [],
+        language: language || 'English',
+        tags: tags || [],
+        full_content: fullContent || '',
+        target_clusters: targetClusters || [],
+        contextual_metadata: contextualMetadata || {},
+        is_ncert: isNcert ?? false,
+        is_state_specific: isStateSpecific ?? false,
+        file_name: fileName || null,
+        file_size_bytes: fileSizeBytes || null,
+        status: status || 'draft',
+        module_source: sourceOrg || 'ADMIN_DASHBOARD',
+      })
+      .select('*')
+      .single();
+
+    if (error) throw error;
+
+    const module = rowToModule(data);
+    console.log('Module created:', module.title);
+    res.status(201).json({ success: true, message: 'Module created', data: { module } });
+  } catch (error) {
+    console.error('Create module error:', error);
+    res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+});
+
+router.put('/modules/:id', requireAuth(), requireAdminOrHigher(), async (req: Request, res: Response) => {
+  const { id } = req.params;
+  const {
+    title, description, competencyArea, moduleType, audience, resourceFormat,
+    sourceOrg, sourcePlatform, educationLevel, classGrades, subjectAreas,
+    stateCodes, board, programTags, language, tags, fullContent, targetClusters,
+    contextualMetadata, isNcert, isStateSpecific, fileName, fileSizeBytes, status
+  } = req.body;
+
+  try {
+    const updateData: any = {
+      title,
+      description,
+      competency_area: competencyArea || null,
+      module_type: moduleType || 'student_textbook',
+      audience: audience || 'student',
+      resource_format: resourceFormat || 'pdf',
+      source_org: sourceOrg || 'NCERT',
+      source_platform: sourcePlatform || 'ePathshala',
+      education_level: educationLevel || null,
+      class_grades: classGrades || [],
+      subject_areas: subjectAreas || [],
+      state_codes: stateCodes || [],
+      board: board || null,
+      program_tags: programTags || [],
+      language: language || 'English',
+      tags: tags || [],
+      full_content: fullContent || '',
+      target_clusters: targetClusters || [],
+      contextual_metadata: contextualMetadata || {},
+      is_ncert: isNcert ?? false,
+      is_state_specific: isStateSpecific ?? false,
+      file_name: fileName || null,
+      file_size_bytes: fileSizeBytes || null,
+      status: status || 'draft',
+      updated_at: new Date().toISOString(),
+    };
+
+    const { data, error } = await supabase
+      .from('training_modules')
+      .update(updateData)
+      .eq('id', id)
+      .select('*')
+      .single();
+
+    if (error) throw error;
+
+    const module = rowToModule(data);
+    console.log('[Backend] Module updated:', module.title);
+    res.json({ success: true, message: 'Module updated', data: { module } });
+  } catch (error) {
+    console.error('Update module error:', error);
+    res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+});
+
+router.delete('/modules/:id', requireAuth(), requireAdminOrHigher(), async (req: Request, res: Response) => {
+  const { id } = req.params;
+
+  try {
+    const { data: module, error: fetchError } = await supabase
+      .from('training_modules')
+      .select('pdf_storage_path')
+      .eq('id', id)
+      .single();
+
+    if (fetchError || !module) {
+      return res.status(404).json({ success: false, error: 'Module not found' });
+    }
+
+    // Remove the stored file, if any (non-fatal)
+    if (module.pdf_storage_path) {
+      const { error: storageError } = await supabase.storage
+        .from(config.storageBucket)
+        .remove([module.pdf_storage_path]);
+      if (storageError) console.warn('[Backend] Could not remove module file from storage:', storageError.message);
+    }
+
+    const { error } = await supabase
+      .from('training_modules')
+      .delete()
+      .eq('id', id);
+
+    if (error) throw error;
+
+    console.log('[Backend] Module deleted safely from DB:', id);
+    res.json({ success: true, message: 'Module deleted successfully', data: null });
+  } catch (error) {
+    console.error('Delete module operation breakdown:', error);
+    res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+});
+
+// Upload module with file (create + upload + parse)
+/**
+ * Extract plain text from a PDF so the AI service can use it as lesson-planner
+ * context (this replaces the old RAGFlow parse step). Non-PDFs return ''.
+ */
+async function extractPdfText(buffer: Buffer, mimetype: string, filename: string): Promise<string> {
+  const isPdf = mimetype === 'application/pdf' || filename.toLowerCase().endsWith('.pdf');
+  if (!isPdf) return '';
+  try {
+    const { extractText, getDocumentProxy } = await import('unpdf');
+    const pdf = await getDocumentProxy(new Uint8Array(buffer));
+    const { text } = await extractText(pdf, { mergePages: true });
+    return (Array.isArray(text) ? text.join('\n') : text).trim();
+  } catch (err) {
+    console.warn('[Backend] PDF text extraction failed (module still saved):', err);
+    return '';
+  }
+}
+
+// Upload module with file: store in Supabase Storage + extract text + create row
+router.post('/modules/upload', requireAuth(), requireAdminOrHigher(), upload.single('file'), async (req: Request, res: Response) => {
+  try {
+    const payload = JSON.parse(req.body.metadata || '{}');
+    const file = req.file;
+
+    if (!payload.title) return res.status(400).json({ success: false, error: 'title is required' });
+    if (!file) return res.status(400).json({ success: false, error: 'file is required' });
+
+    // 1. Store the original file
+    const safeName = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const storagePath = `modules/${Date.now()}_${safeName}`;
+    const { error: storageError } = await supabase.storage
+      .from(config.storageBucket)
+      .upload(storagePath, file.buffer, { contentType: file.mimetype, upsert: false });
+    if (storageError) {
+      return res.status(500).json({
+        success: false,
+        error: `File storage failed: ${storageError.message}. Check that the "${config.storageBucket}" bucket exists.`,
+      });
+    }
+
+    // 2. Pull text out of the PDF unless the admin pasted content manually
+    const extracted = payload.fullContent ? '' : await extractPdfText(file.buffer, file.mimetype, file.originalname);
+
+    // 3. Create the module row
+    const { data: moduleRow, error: createError } = await supabase.from('training_modules').insert({
+      title: payload.title,
+      description: payload.description || null,
+      competency_area: payload.competencyArea || null,
+      module_type: payload.moduleType || 'student_textbook',
+      module_subtype: payload.moduleSubtype || null,
+      teacher_material_type: payload.teacherMaterialType || null,
+      textbook_type: payload.textbookType || null,
+      intended_use: payload.intendedUse || null,
+      audience: payload.audience || 'student',
+      audience_tags: payload.audienceTags || [],
+      resource_format: payload.resourceFormat || 'pdf',
+      source_org: payload.sourceOrg || 'NCERT',
+      source_platform: payload.sourcePlatform || null,
+      source_url: payload.sourceUrl || null,
+      education_level: payload.educationLevel || null,
+      class_grades: payload.classGrades || [],
+      subject_areas: payload.subjectAreas || [],
+      state_codes: payload.stateCodes || [],
+      board: payload.board || null,
+      program_tags: payload.programTags || [],
+      medium_tags: payload.mediumTags || [],
+      language: payload.language || 'English',
+      tags: payload.tags || [],
+      full_content: payload.fullContent || extracted,
+      target_clusters: payload.targetClusters || [],
+      contextual_metadata: payload.contextualMetadata || {},
+      is_ncert: payload.isNcert ?? false,
+      is_state_specific: payload.isStateSpecific ?? false,
+      pdf_storage_path: storagePath,
+      file_name: file.originalname,
+      file_size_bytes: file.size,
+      edition_label: payload.editionLabel || null,
+      publication_year: payload.publicationYear || null,
+      version_label: payload.versionLabel || null,
+      status: payload.status || 'draft',
+      uploader_admin_id: getUser(req)?.user_id || payload.uploaderAdminId || null,
+      module_source: payload.sourceOrg || 'ADMIN_DASHBOARD',
+    }).select('*').single();
+
+    if (createError) {
+      await supabase.storage.from(config.storageBucket).remove([storagePath]);
+      throw createError;
+    }
+
+    console.log('[Backend] Module uploaded:', moduleRow.id, `(${extracted.length} chars extracted)`);
+    res.status(201).json({
+      success: true,
+      message: 'Module uploaded successfully',
+      data: { module: rowToModule(moduleRow), extractedChars: extracted.length },
+    });
+  } catch (error: any) {
+    console.error('Module upload failure:', error);
+    res.status(500).json({ success: false, error: error.message || 'Internal server error processing asset.' });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Training Feedback Endpoints (AUTHENTICATED)
+// ─────────────────────────────────────────────────────────────────────────────
+
+router.get('/training-feedback', requireAuth(), async (req: Request, res: Response) => {
+  try {
+    const { data, error } = await supabase
+      .from('training_feedback')
+      .select(`
+        *,
+        training_modules (
+          id, title, competency_area, module_type, audience
+        )
+      `)
+      .order('created_at', { ascending: false });
+
+    if (error) throw error;
+
+    const feedbacks = (data || []).map((item: any) => ({
+      id: item.id,
+      teacherId: item.teacher_id,
+      teacherName: item.teacher_name,
+      assignmentId: item.assignment_id,
+      moduleId: item.module_id,
+      rating: item.rating,
+      wasHelpful: item.was_helpful,
+      comment: item.comment,
+      strengths: item.strengths || [],
+      improvements: item.improvements || [],
+      stillHasIssue: item.still_has_issue,
+      needsAdditionalSupport: item.needs_additional_support,
+      createdAt: item.created_at,
+      module: item.training_modules ? {
+        id: item.training_modules.id,
+        title: item.training_modules.title,
+        competencyArea: item.training_modules.competency_area,
+        moduleType: item.training_modules.module_type,
+        audience: item.training_modules.audience
+      } : null
+    }));
+
+    res.json({ success: true, data: { feedbacks } });
+  } catch (error) {
+    console.error('Get training feedback error:', error);
+    res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+});
+
+router.get('/training-feedback/module/:moduleId', requireAuth(), async (req: Request, res: Response) => {
+  const { moduleId } = req.params;
+
+  try {
+    const { data, error } = await supabase
+      .from('training_feedback')
+      .select('*')
+      .eq('module_id', moduleId)
+      .order('created_at', { ascending: false });
+
+    if (error) throw error;
+
+    const feedbacks = (data || []).map((item: any) => ({
+      id: item.id,
+      teacherId: item.teacher_id,
+      teacherName: item.teacher_name,
+      assignmentId: item.assignment_id,
+      moduleId: item.module_id,
+      rating: item.rating,
+      wasHelpful: item.was_helpful,
+      comment: item.comment,
+      strengths: item.strengths || [],
+      improvements: item.improvements || [],
+      stillHasIssue: item.still_has_issue,
+      needsAdditionalSupport: item.needs_additional_support,
+      createdAt: item.created_at
+    }));
+
+    res.json({ success: true, data: { feedbacks } });
+  } catch (error) {
+    console.error('Get module feedback error:', error);
+    res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+});
+
+router.get('/training-feedback/teacher/:teacherId', requireAuth(), async (req: Request, res: Response) => {
+  const { teacherId } = req.params;
+
+  try {
+    const { data, error } = await supabase
+      .from('training_feedback')
+      .select(`
+        *,
+        training_modules (
+          id, title, competency_area, module_type, audience
+        )
+      `)
+      .eq('teacher_id', teacherId)
+      .order('created_at', { ascending: false });
+
+    if (error) throw error;
+
+    const feedbacks = (data || []).map((item: any) => ({
+      id: item.id,
+      teacherId: item.teacher_id,
+      teacherName: item.teacher_name,
+      assignmentId: item.assignment_id,
+      moduleId: item.module_id,
+      rating: item.rating,
+      wasHelpful: item.was_helpful,
+      comment: item.comment,
+      strengths: item.strengths || [],
+      improvements: item.improvements || [],
+      stillHasIssue: item.still_has_issue,
+      needsAdditionalSupport: item.needs_additional_support,
+      createdAt: item.created_at,
+      module: item.training_modules ? {
+        id: item.training_modules.id,
+        title: item.training_modules.title,
+        competencyArea: item.training_modules.competency_area,
+        moduleType: item.training_modules.module_type,
+        audience: item.training_modules.audience
+      } : null
+    }));
+
+    res.json({ success: true, data: { feedbacks } });
+  } catch (error) {
+    console.error('Get teacher training feedback error:', error);
+    res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Lesson Planner CRUD Operations
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Explicitly save or persist a lesson plan to the database
+ * POST /api/dashboard/lessons/plans
+ */
+router.post('/lessons/plans', requireAuth(), async (req: Request, res: Response) => {
+  try {
+    const { 
+      teacher_id, class_name, subject, topic, lesson_json, 
+      assignment_json, board, language, duration_minutes, 
+      context_chunks_used, notes, status
+    } = req.body;
+
+    // Strict validation matching the Python script
+    if (!teacher_id || !class_name || !subject || !topic || !lesson_json) {
+      return res.status(400).json({ 
+        success: false, 
+        error: 'teacher_id, class_name, subject, topic, and lesson_json are required' 
+      });
+    }
+
+    const { data: record, error } = await supabase
+      .from('lesson_plans')
+      .insert({
+        teacher_id,
+        class_name,
+        subject,
+        topic,
+        board: board || 'CBSE',
+        language: language || 'English',
+        duration_minutes: parseInt(duration_minutes || '45', 10),
+        // Supabase handles jsonb natively if passed as objects, or stringified text matching schema
+        lesson_json: typeof lesson_json === 'object' ? JSON.stringify(lesson_json) : lesson_json,
+        assignment_json: assignment_json ? (typeof assignment_json === 'object' ? JSON.stringify(assignment_json) : assignment_json) : null,
+        context_chunks_used: parseInt(context_chunks_used || '0', 10),
+        notes: notes || null,
+        status: status || 'saved'
+      })
+      .select('*')
+      .single();
+
+    if (error) throw error;
+
+    res.status(201).json({ success: true, plan_id: record.id, plan: record });
+  } catch (error: any) {
+    console.error('[Dashboard] Save lesson plan error:', error);
+    res.status(500).json({ success: false, error: error.message || 'Internal server error' });
+  }
+});
+
+/**
+ * List lesson plans with pagination and metadata filters
+ * GET /api/dashboard/lessons/plans
+ */
+router.get('/lessons/plans', requireAuth(), async (req: Request, res: Response) => {
+  try {
+    const teacherId = req.query.teacher_id as string;
+    const subject = req.query.subject as string;
+    const className = req.query.class_name as string;
+    const limit = parseInt(req.query.limit as string || '20', 10);
+    const offset = parseInt(req.query.offset as string || '0', 10);
+
+    let query = supabase
+      .from('lesson_plans')
+      .select('id, teacher_id, class_name, subject, topic, board, language, duration_minutes, status, notes, context_chunks_used, created_at, updated_at', { count: 'exact' })
+      .order('created_at', { ascending: false })
+      .range(offset, offset + limit - 1);
+
+    if (teacherId) query = query.eq('teacher_id', teacherId);
+    if (subject) query = query.eq('subject', subject);
+    if (className) query = query.eq('class_name', className);
+
+    const { data, error, count } = await query;
+    if (error) throw error;
+
+    res.json({
+      success: true,
+      plans: data || [],
+      total: count || 0,
+      limit,
+      offset
+    });
+  } catch (error: any) {
+    console.error('[Dashboard] List lesson plans error:', error);
+    res.status(500).json({ success: false, error: error.message || 'Internal server error' });
+  }
+});
+
+/**
+ * Retrieve a complete single lesson plan containing full json objects
+ * GET /api/dashboard/lessons/plans/:planId
+ */
+router.get('/lessons/plans/:planId', requireAuth(), async (req: Request, res: Response) => {
+  try {
+    const { planId } = req.params;
+
+    const { data: plan, error } = await supabase
+      .from('lesson_plans')
+      .select('*')
+      .eq('id', planId)
+      .single();
+
+    if (error) throw error;
+    if (!plan) return res.status(404).json({ success: false, error: 'Plan not found' });
+
+    // Safeguard parsing stringified JSON text columns back into clean JavaScript objects
+    if (typeof plan.lesson_json === 'string') {
+      try { plan.lesson_json = JSON.parse(plan.lesson_json); } catch (e) {}
+    }
+    if (typeof plan.assignment_json === 'string') {
+      try { plan.assignment_json = JSON.parse(plan.assignment_json); } catch (e) {}
+    }
+
+    res.json({ success: true, plan });
+  } catch (error: any) {
+    console.error('[Dashboard] Get lesson plan error:', error);
+    res.status(500).json({ success: false, error: error.message || 'Internal server error' });
+  }
+});
+
+/**
+ * Update lightweight statuses or personal text notes on a lesson plan
+ * PATCH /api/dashboard/lessons/plans/:planId
+ */
+router.patch('/lessons/plans/:planId', requireAuth(), async (req: Request, res: Response) => {
+  try {
+    const { planId } = req.params;
+    const { notes, status } = req.body;
+
+    const updatePayload: any = { updated_at: new Date().toISOString() };
+    if (notes !== undefined) updatePayload.notes = notes;
+    if (status !== undefined) updatePayload.status = status;
+
+    if (Object.keys(updatePayload).length === 1) {
+      return res.status(400).json({ success: false, error: "Nothing to update — pass 'notes' or 'status'" });
+    }
+
+    const { data: updatedPlan, error } = await supabase
+      .from('lesson_plans')
+      .update(updatePayload)
+      .eq('id', planId)
+      .select('*')
+      .single();
+
+    if (error) throw error;
+    if (!updatedPlan) return res.status(404).json({ success: false, error: 'Plan not found' });
+
+    res.json({ success: true, plan: updatedPlan });
+  } catch (error: any) {
+    console.error('[Dashboard] Update lesson plan error:', error);
+    res.status(500).json({ success: false, error: error.message || 'Internal server error' });
+  }
+});
+
+/**
+ * Hard delete a lesson plan from storage
+ * DELETE /api/dashboard/lessons/plans/:planId
+ */
+router.delete('/lessons/plans/:planId', requireAuth(), async (req: Request, res: Response) => {
+  try {
+    const { planId } = req.params;
+
+    const { error } = await supabase
+      .from('lesson_plans')
+      .delete()
+      .eq('id', planId);
+
+    if (error) throw error;
+
+    res.json({ success: true, deleted_id: planId });
+  } catch (error: any) {
+    console.error('[Dashboard] Delete lesson plan error:', error);
+    res.status(500).json({ success: false, error: error.message || 'Internal server error' });
+  }
+});
+
+/**
+ * Lightweight query optimized for historical views on teacher mobile/web dashboards
+ * GET /api/dashboard/lessons/history/:teacherId
+ */
+router.get('/lessons/history/:teacherId', requireAuth(), async (req: Request, res: Response) => {
+  try {
+    const { teacherId } = req.params;
+    const limit = parseInt(req.query.limit as string || '10', 10);
+    const offset = parseInt(req.query.offset as string || '0', 10);
+
+    const { data, error, count } = await supabase
+      .from('lesson_plans')
+      .select('id, class_name, subject, topic, board, language, duration_minutes, status, created_at', { count: 'exact' })
+      .eq('teacher_id', teacherId)
+      .order('created_at', { ascending: false })
+      .range(offset, offset + limit - 1);
+
+    if (error) throw error;
+
+    res.json({
+      success: true,
+      teacher_id: teacherId,
+      plans: data || [],
+      total: count || 0,
+      limit,
+      offset
+    });
+  } catch (error: any) {
+    console.error('[Dashboard] Get teacher history error:', error);
+    res.status(500).json({ success: false, error: error.message || 'Internal server error' });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Lesson generation (proxied to the AI service, Gemini-only, no RAGFlow)
+// ─────────────────────────────────────────────────────────────────────────────
+
+async function forwardToAI(req: Request, res: Response, aiPath: string) {
+  try {
+    const aiRes = await fetch(`${config.aiServiceUrl}${aiPath}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: req.headers.authorization || '',
+      },
+      body: JSON.stringify(req.body || {}),
+    });
+    const body = await aiRes.json().catch(() => ({ error: 'AI service returned a non-JSON response' }));
+    res.status(aiRes.status).json(body);
+  } catch (error: any) {
+    console.error(`[Dashboard] AI service unreachable at ${aiPath}:`, error?.message);
+    res.status(502).json({ success: false, error: 'AI service unreachable' });
+  }
+}
+
+/** POST /api/dashboard/lessons/generate  → AI /api/lesson/generate */
+router.post('/lessons/generate', requireAuth(), requireAdminOrHigher(), (req, res) =>
+  forwardToAI(req, res, '/api/lesson/generate'));
+
+/** POST /api/dashboard/lessons/context  → AI /api/lesson/context (preview of module text used) */
+router.post('/lessons/context', requireAuth(), (req, res) =>
+  forwardToAI(req, res, '/api/lesson/context'));
+
+/** POST /api/dashboard/lessons/plans/:planId/assignment  → AI regenerate worksheet */
+router.post('/lessons/plans/:planId/assignment', requireAuth(), requireAdminOrHigher(), (req, res) =>
+  forwardToAI(req, res, `/api/lesson/plans/${encodeURIComponent(String(req.params.planId))}/assignment`));
 
 export default router;

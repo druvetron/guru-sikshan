@@ -17,6 +17,10 @@ const statusConfig: Record<string, { label: string; className: string }> = {
     label: "In Review",
     className: "bg-blue-100 text-blue-800 hover:bg-blue-100 dark:bg-blue-900/30 dark:text-blue-300",
   },
+  training_assigned: {
+    label: "Training Assigned",
+    className: "bg-purple-100 text-purple-800 hover:bg-purple-100 dark:bg-purple-900/30 dark:text-purple-300",
+  },
   resolved: {
     label: "Resolved",
     className: "bg-green-100 text-green-800 hover:bg-green-100 dark:bg-green-900/30 dark:text-green-300",

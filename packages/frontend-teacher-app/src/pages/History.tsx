@@ -14,6 +14,7 @@ const statusFilters: { value: IssueStatus | 'all'; label: string }[] = [
   { value: 'all', label: 'All Status' },
   { value: 'pending', label: 'Pending' },
   { value: 'in_review', label: 'In Review' },
+  { value: 'training_assigned', label: 'Training Assigned' },
   { value: 'resolved', label: 'Resolved' },
   { value: 'rejected', label: 'Rejected' },
 ];

@@ -1,160 +1,303 @@
-import { Router } from 'express';
-import { supabase } from './supabaseClient.js';
+/**
+ * Teacher App Routes  (/api/teacher/*)
+ *
+ * Handles:
+ * - Teacher login (bcrypt) → JWT with role "teacher"
+ * - Issue reporting + history (table: issues)
+ * - AI training assignment on new issues (AI service /api/issue-to-training)
+ * - Assigned trainings + training feedback
+ *
+ * Security:
+ * - Everything except /auth/login needs a teacher JWT
+ * - A teacher can only read/write their own rows
+ */
+import { Router, Request, Response } from 'express';
 import bcrypt from 'bcrypt';
-import fetch from 'node-fetch';
-import path from 'path';
-import dotenv from 'dotenv';
+import { supabase } from './supabaseClient.js';
+import { config } from './config.js';
+import { requireAuth, requireTeacher, signToken, getUser } from './auth.js';
 
-dotenv.config({
-  path: path.resolve(__dirname, '../../..', '.env'),
-});
-
-// ✅ RE-ADDED: This was missing!
 const router = Router();
+const teacherOnly = [requireAuth(), requireTeacher()];
 
-// ✅ FIXED: Using IPv4 to prevent Mac connection issues
-const AI_SERVICE_URL = process.env.AI_SERVICE_URL || 'http://127.0.0.1:5001';
+function toIssue(item: any) {
+  return {
+    id: item.id,
+    teacherId: item.teacher_id,
+    cluster: item.cluster,
+    category: item.category,
+    description: item.description,
+    status: item.status,
+    createdAt: item.created_at,
+    updatedAt: item.updated_at,
+    adminRemarks: item.admin_remarks,
+  };
+}
 
-// ==================== AUTH ENDPOINTS ====================
+// ─────────────────────────────────────────────────────────────────────────────
+// Auth (PUBLIC)
+// ─────────────────────────────────────────────────────────────────────────────
 
-router.get('/test-ai-config', (req, res) => {
-  res.json({
-    AI_SERVICE_URL: process.env.AI_SERVICE_URL || 'NOT SET',
-    isConfigured: !!process.env.AI_SERVICE_URL,
-    nodeVersion: process.version,
-  });
-});
-
-router.post('/auth/login', async (req, res) => {
-  const { email, password } = req.body;
-  if (!email || !password) return res.status(400).json({ error: 'Email and password are required' });
+router.post('/auth/login', async (req: Request, res: Response) => {
+  const { email, password } = req.body || {};
+  if (!email || !password) {
+    return res.status(400).json({ success: false, error: 'Email and password are required' });
+  }
 
   try {
     const { data: teacher, error } = await supabase
       .from('teachers')
       .select('*')
-      .eq('email', email)
+      .eq('email', String(email).toLowerCase())
       .single();
 
-    if (error || !teacher) return res.status(401).json({ error: 'Invalid credentials' });
+    if (error || !teacher || !teacher.password_hash) {
+      return res.status(401).json({ success: false, error: 'Invalid credentials' });
+    }
 
     const isValidPassword = await bcrypt.compare(password, teacher.password_hash);
-    if (!isValidPassword) return res.status(401).json({ error: 'Invalid credentials' });
+    if (!isValidPassword) {
+      return res.status(401).json({ success: false, error: 'Invalid credentials' });
+    }
 
     const { password_hash, ...teacherData } = teacher;
-    res.json({ success: true, teacher: teacherData });
+    const token = signToken({ user_id: teacher.id, email: teacher.email, role: 'teacher' }, '7d');
+
+    res.json({ success: true, token, teacher: teacherData });
   } catch (error) {
-    console.error('Login error:', error);
-    res.status(500).json({ error: 'Internal server error' });
+    console.error('[Teacher] Login error:', error);
+    res.status(500).json({ success: false, error: 'Internal server error' });
   }
 });
 
-// ==================== FEEDBACK ENDPOINTS ====================
+// ─────────────────────────────────────────────────────────────────────────────
+// Issues (TEACHER)
+// ─────────────────────────────────────────────────────────────────────────────
 
-// 🔍 DEBUG VERSION: Get all feedback for a teacher
-router.get('/feedback/teacher/:teacherId', async (req, res) => {
-  const { teacherId } = req.params;
-
-  console.log(`\n🔍 HISTORY REQUEST: Checking feedback for Teacher ID: [${teacherId}]`);
-
+/** GET /api/teacher/issues  — the logged-in teacher's issues */
+router.get('/issues', ...teacherOnly, async (req: Request, res: Response) => {
+  const teacherId = getUser(req)!.user_id;
   try {
     const { data, error } = await supabase
-      .from('feedback')
+      .from('issues')
       .select('*')
       .eq('teacher_id', teacherId)
       .order('created_at', { ascending: false });
 
-    if (error) {
-      console.error('❌ Supabase Query Error:', error.message);
-      throw error;
+    if (error) throw error;
+    res.json({ success: true, issues: (data || []).map(toIssue) });
+  } catch (error) {
+    console.error('[Teacher] Get issues error:', error);
+    res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+});
+
+/** GET /api/teacher/issues/:id */
+router.get('/issues/:id', ...teacherOnly, async (req: Request, res: Response) => {
+  const teacherId = getUser(req)!.user_id;
+  try {
+    const { data, error } = await supabase
+      .from('issues')
+      .select('*')
+      .eq('id', req.params.id)
+      .eq('teacher_id', teacherId)
+      .single();
+
+    if (error || !data) return res.status(404).json({ success: false, error: 'Issue not found' });
+    res.json({ success: true, issue: toIssue(data) });
+  } catch (error) {
+    res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+});
+
+/** GET /api/teacher/issues/:id/ai-response — training the AI assigned for this issue */
+router.get('/issues/:id/ai-response', ...teacherOnly, async (req: Request, res: Response) => {
+  const teacherId = getUser(req)!.user_id;
+  try {
+    const { data, error } = await supabase
+      .from('personalized_training')
+      .select('*, training_modules(id, title)')
+      .eq('issue_id', req.params.id)
+      .eq('teacher_id', teacherId)
+      .order('created_at', { ascending: false })
+      .limit(1);
+
+    if (error) throw error;
+    const row = data?.[0];
+    if (!row) return res.json({ success: true, aiResponse: null });
+
+    res.json({
+      success: true,
+      aiResponse: {
+        assigned_module: row.training_modules?.title || row.training_module || 'Training module',
+        suggestion: row.personalized_content || '',
+        module_id: row.module_id,
+        status: row.status,
+      },
+    });
+  } catch (error) {
+    console.error('[Teacher] Get AI response error:', error);
+    res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+});
+
+/** POST /api/teacher/issues — report a classroom issue; AI assigns a training */
+// Must match the issues.category check in the SQL migration
+const ISSUE_CATEGORIES = ['academic', 'infrastructure', 'administrative', 'safety', 'technology', 'other'];
+
+router.post('/issues', ...teacherOnly, async (req: Request, res: Response) => {
+  const teacherId = getUser(req)!.user_id;
+  const { cluster, category, description } = req.body || {};
+
+  if (!category || !description) {
+    return res.status(400).json({ success: false, error: 'category and description are required' });
+  }
+  if (!ISSUE_CATEGORIES.includes(category)) {
+    return res.status(400).json({ success: false, error: `category must be one of: ${ISSUE_CATEGORIES.join(', ')}` });
+  }
+
+  try {
+    // Fall back to the teacher's own cluster if the app did not send one
+    let issueCluster = cluster;
+    if (!issueCluster) {
+      const { data: t } = await supabase.from('teachers').select('cluster').eq('id', teacherId).single();
+      issueCluster = t?.cluster || null;
     }
 
-    console.log(`✅ Found ${data?.length || 0} rows for THIS teacher.`);
-    
-    const feedbacks = data.map(item => ({
-      id: item.id,
-      teacherId: item.teacher_id,
-      cluster: item.cluster,
-      category: item.category,
-      description: item.description,
-      status: item.status,
-      createdAt: item.created_at,
-      updatedAt: item.updated_at,
-      adminRemarks: item.admin_remarks,
-    }));
-
-    res.json({ success: true, feedbacks });
-  } catch (error) {
-    console.error('Get feedback error:', error);
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-router.get('/feedback/:id', async (req, res) => {
-  const { id } = req.params;
-  try {
-    const { data, error } = await supabase.from('feedback').select('*').eq('id', id).single();
-    if (error || !data) return res.status(404).json({ error: 'Feedback not found' });
-    res.json({ success: true, feedback: data });
-  } catch (error) {
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-router.post('/feedback', async (req, res) => {
-  const { teacherId, cluster, category, description } = req.body;
-  console.log('📝 Feedback submission received:', { teacherId, cluster, category });
-
-  try {
-    // 1. Save to Supabase
-    const { data: feedbackData, error: feedbackError } = await supabase
-      .from('feedback')
-      .insert([{ teacher_id: teacherId, cluster, category, description, status: 'pending' }])
+    const { data: issue, error } = await supabase
+      .from('issues')
+      .insert({ teacher_id: teacherId, cluster: issueCluster, category, description, status: 'pending' })
       .select()
       .single();
 
-    if (feedbackError) throw feedbackError;
-    console.log('✅ Feedback saved with ID:', feedbackData.id);
+    if (error) throw error;
 
-    // 2. Call AI Service
+    // Ask the AI service to assign a training (non-fatal if it is down)
     let aiResponse = null;
     try {
-      const aiServiceUrl = `${AI_SERVICE_URL}/api/feedback-to-training`;
-      console.log('🤖 Calling AI Service at:', aiServiceUrl);
-      
-      const aiResult = await fetch(aiServiceUrl, {
+      const aiRes = await fetch(`${config.aiServiceUrl}/api/issue-to-training`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          teacher_id: teacherId,
-          feedback_id: feedbackData.id,
-          admin_id: 'system_auto'
-        })
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: req.headers.authorization || '', // AI service checks it is this teacher
+        },
+        body: JSON.stringify({ teacher_id: teacherId, issue_id: issue.id }),
       });
-
-      if (aiResult.ok) {
-        const aiData = await aiResult.json();
-        console.log('✅ AI Training Assigned');
+      if (aiRes.ok) {
+        const aiData: any = await aiRes.json();
         aiResponse = {
-          suggestion: `Training Assigned: ${aiData.assigned_module}`,
+          suggestion: aiData.personalized_message,
+          assignedModule: aiData.assigned_module,
           inferredGaps: aiData.inferred_gaps,
-          priority: 'high'
+          priority: aiData.priority || 'medium',
         };
+      } else {
+        console.warn('[Teacher] AI service returned', aiRes.status);
       }
-    } catch (aiError) {
-      console.error('⚠️ AI Service Unreachable (Skipping):', aiError);
+    } catch (aiError: any) {
+      console.warn('[Teacher] AI service unreachable (skipping):', aiError?.message);
     }
 
-    res.status(201).json({
-      success: true,
-      feedback: feedbackData,
-      aiResponse
-    });
+    res.status(201).json({ success: true, issue: toIssue(issue), aiResponse });
   } catch (error) {
-    console.error('Submit feedback error:', error);
-    res.status(500).json({ error: 'Internal server error' });
+    console.error('[Teacher] Submit issue error:', error);
+    res.status(500).json({ success: false, error: 'Internal server error' });
   }
 });
 
-// ✅ RE-ADDED: This export is critical!
+// ─────────────────────────────────────────────────────────────────────────────
+// Trainings (TEACHER)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** GET /api/teacher/trainings — trainings assigned to the logged-in teacher */
+router.get('/trainings', ...teacherOnly, async (req: Request, res: Response) => {
+  const teacherId = getUser(req)!.user_id;
+  try {
+    const { data, error } = await supabase
+      .from('personalized_training')
+      .select('*, training_modules(id, title, description, competency_area, full_content, pdf_storage_path)')
+      .eq('teacher_id', teacherId)
+      .order('created_at', { ascending: false });
+
+    if (error) throw error;
+
+    const trainings = (data || []).map((row: any) => ({
+      id: row.id,
+      moduleId: row.module_id,
+      issueId: row.issue_id,
+      title: row.training_modules?.title || row.training_module || 'Training module',
+      description: row.training_modules?.description || '',
+      competencyArea: row.training_modules?.competency_area || null,
+      personalizedContent: row.personalized_content || '',
+      status: row.status,
+      completionPercentage: row.completion_percentage || 0,
+      createdAt: row.created_at,
+    }));
+
+    res.json({ success: true, trainings });
+  } catch (error) {
+    console.error('[Teacher] Get trainings error:', error);
+    res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+});
+
+/** PATCH /api/teacher/trainings/:id/progress  { completionPercentage, status? } */
+router.patch('/trainings/:id/progress', ...teacherOnly, async (req: Request, res: Response) => {
+  const teacherId = getUser(req)!.user_id;
+  const pct = Math.max(0, Math.min(100, Number(req.body?.completionPercentage ?? 0)));
+  const status = req.body?.status || (pct >= 100 ? 'completed' : 'in_progress');
+  try {
+    const { data, error } = await supabase
+      .from('personalized_training')
+      .update({ completion_percentage: pct, status, updated_at: new Date().toISOString() })
+      .eq('id', req.params.id)
+      .eq('teacher_id', teacherId)
+      .select()
+      .single();
+
+    if (error || !data) return res.status(404).json({ success: false, error: 'Training not found' });
+    res.json({ success: true, training: data });
+  } catch (error) {
+    res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+});
+
+/** POST /api/teacher/training-feedback — rating after finishing a training */
+router.post('/training-feedback', ...teacherOnly, async (req: Request, res: Response) => {
+  const user = getUser(req)!;
+  const {
+    assignmentId, moduleId, rating, wasHelpful, comment,
+    strengths, improvements, stillHasIssue, needsAdditionalSupport,
+  } = req.body || {};
+
+  if (!rating) return res.status(400).json({ success: false, error: 'rating is required' });
+
+  try {
+    const { data: t } = await supabase.from('teachers').select('name').eq('id', user.user_id).single();
+    const { data, error } = await supabase
+      .from('training_feedback')
+      .insert({
+        teacher_id: user.user_id,
+        teacher_name: t?.name || null,
+        assignment_id: assignmentId || null,
+        module_id: moduleId || null,
+        rating,
+        was_helpful: wasHelpful ?? null,
+        comment: comment || null,
+        strengths: strengths || [],
+        improvements: improvements || [],
+        still_has_issue: stillHasIssue ?? false,
+        needs_additional_support: needsAdditionalSupport ?? false,
+      })
+      .select()
+      .single();
+
+    if (error) throw error;
+    res.status(201).json({ success: true, feedback: data });
+  } catch (error) {
+    console.error('[Teacher] Training feedback error:', error);
+    res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+});
+
 export default router;
