@@ -1,8 +1,10 @@
 import { useState, useEffect, useMemo } from 'react';
+import { Link } from 'react-router-dom';
 import {
   Plus,
   Edit3,
   Trash2,
+  Layers,
   Save,
   X,
   Upload as UploadIcon,
@@ -460,6 +462,15 @@ export default function UploadModules() {
                     {module.fullContent ? ' • text extracted' : ''}
                   </div>
                 )}
+
+                <Link
+                  to={`/modules/${module.id}`}
+                  className="mt-3 inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:underline"
+                >
+                  <Layers className="w-4 h-4" />
+                  {module.chunkCount ? `View ${module.chunkCount} chunk${module.chunkCount === 1 ? '' : 's'}` : 'View chunks'}
+                  {module.pageCount ? ` · ${module.pageCount} pages` : ''}
+                </Link>
               </div>
             ))}
           </div>

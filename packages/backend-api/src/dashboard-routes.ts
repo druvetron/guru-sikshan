@@ -64,6 +64,12 @@ function rowToModule(m: any) {
     versionLabel: m.version_label || null,
     status: m.status || 'draft',
     uploaderAdminId: m.uploader_admin_id || null,
+    chunkCount: m.chunk_count ?? 0,
+    pageCount: m.page_count ?? null,
+    embeddingModel: m.embedding_model || null,
+    embeddingStatus: m.embedding_status || null,
+    embeddingError: m.embedding_error || null,
+    indexedAt: m.indexed_at || null,
     createdAt: m.created_at,
     updatedAt: m.updated_at,
   };
@@ -80,7 +86,7 @@ router.get('/issues/all', requireAuth(), async (req: Request, res: Response) => 
   try {
     let query = supabase
       .from('issues')
-      .select('*, teachers!inner(name, email, employee_id)', { count: 'exact' })
+      .select('*, teachers!inner(name, email, employee_id), issue_ai_answers(status, confidence)', { count: 'exact' })
       .order('created_at', { ascending: false })
       .range(Number(offset), Number(offset) + Number(limit) - 1);
 
@@ -111,6 +117,8 @@ router.get('/issues/all', requireAuth(), async (req: Request, res: Response) => 
       createdAt: item.created_at,
       updatedAt: item.updated_at,
       adminRemarks: item.admin_remarks,
+      aiAnswerStatus: firstRow(item.issue_ai_answers)?.status || null,
+      aiConfidence: firstRow(item.issue_ai_answers)?.confidence ?? null,
     }));
 
     res.json({
@@ -382,6 +390,7 @@ router.post('/modules', requireAuth(), requireAdminOrHigher(), async (req: Reque
 
     if (error) throw error;
 
+    if (data.full_content) await indexModule(req, data.id);
     const module = rowToModule(data);
     console.log('Module created:', module.title);
     res.status(201).json({ success: true, message: 'Module created', data: { module } });
@@ -438,6 +447,7 @@ router.put('/modules/:id', requireAuth(), requireAdminOrHigher(), async (req: Re
 
     if (error) throw error;
 
+    if (fullContent !== undefined) await indexModule(req, data.id);
     const module = rowToModule(data);
     console.log('[Backend] Module updated:', module.title);
     res.json({ success: true, message: 'Module updated', data: { module } });
@@ -495,8 +505,9 @@ async function extractPdfText(buffer: Buffer, mimetype: string, filename: string
   try {
     const { extractText, getDocumentProxy } = await import('unpdf');
     const pdf = await getDocumentProxy(new Uint8Array(buffer));
-    const { text } = await extractText(pdf, { mergePages: true });
-    return (Array.isArray(text) ? text.join('\n') : text).trim();
+    // Pages are kept apart with a form feed so chunks can record their page numbers
+    const { text } = await extractText(pdf, { mergePages: false });
+    return (Array.isArray(text) ? text.join('\f') : text).trim();
   } catch (err) {
     console.warn('[Backend] PDF text extraction failed (module still saved):', err);
     return '';
@@ -575,15 +586,176 @@ router.post('/modules/upload', requireAuth(), requireAdminOrHigher(), upload.sin
     }
 
     console.log('[Backend] Module uploaded:', moduleRow.id, `(${extracted.length} chars extracted)`);
+
+    // 4. Split into chunks + embeddings for retrieval
+    const indexing = moduleRow.full_content ? await indexModule(req, moduleRow.id) : null;
+    const { data: fresh } = await supabase.from('training_modules').select('*').eq('id', moduleRow.id).single();
+
     res.status(201).json({
       success: true,
       message: 'Module uploaded successfully',
-      data: { module: rowToModule(moduleRow), extractedChars: extracted.length },
+      data: { module: rowToModule(fresh || moduleRow), extractedChars: extracted.length, indexing },
     });
   } catch (error: any) {
     console.error('Module upload failure:', error);
     res.status(500).json({ success: false, error: error.message || 'Internal server error processing asset.' });
   }
+});
+
+/** One-to-one embeds come back as an object or a one-item array depending on the FK */
+function firstRow(x: any) {
+  return Array.isArray(x) ? x[0] : x;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// RAG: module chunks and issue AI answers (admin dashboard)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Ask the AI service to (re)build a module's chunks + embeddings. Never throws. */
+async function indexModule(req: Request, moduleId: string): Promise<any> {
+  try {
+    const aiRes = await fetch(`${config.aiServiceUrl}/api/modules/${moduleId}/index`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: req.headers.authorization || '' },
+    });
+    const body: any = await aiRes.json().catch(() => ({}));
+    if (!aiRes.ok) return { success: false, error: body.error || `AI service returned ${aiRes.status}` };
+    return body;
+  } catch (err: any) {
+    console.warn('[Backend] Chunk indexing failed (AI service unreachable):', err?.message);
+    return { success: false, error: 'AI service unreachable' };
+  }
+}
+
+/**
+ * POST /api/dashboard/modules/:id/reindex
+ * Re-extract the stored PDF page by page and rebuild its chunks. Use for
+ * modules uploaded before chunking existed, or after changing the text.
+ */
+router.post('/modules/:id/reindex', requireAuth(), requireAdminOrHigher(), async (req: Request, res: Response) => {
+  try {
+    const { data: m, error } = await supabase
+      .from('training_modules').select('id, pdf_storage_path, file_name, full_content')
+      .eq('id', req.params.id).maybeSingle();
+    if (error) throw error;
+    if (!m) return res.status(404).json({ success: false, error: 'Module not found' });
+
+    let extractedChars: number | null = null;
+    const isPdf = (m.pdf_storage_path || m.file_name || '').toLowerCase().endsWith('.pdf');
+    if (m.pdf_storage_path && isPdf) {
+      const { data: blob, error: dlError } = await supabase.storage.from(config.storageBucket).download(m.pdf_storage_path);
+      if (dlError || !blob) {
+        return res.status(500).json({ success: false, error: `Could not read the stored file: ${dlError?.message}` });
+      }
+      const text = await extractPdfText(Buffer.from(await blob.arrayBuffer()), 'application/pdf', m.file_name || 'file.pdf');
+      if (text) {
+        await supabase.from('training_modules').update({ full_content: text }).eq('id', m.id);
+        extractedChars = text.length;
+      }
+    }
+
+    const indexing = await indexModule(req, m.id);
+    res.status(indexing.success === false ? 502 : 200).json({ success: indexing.success !== false, extractedChars, indexing });
+  } catch (error: any) {
+    console.error('Reindex module error:', error);
+    res.status(500).json({ success: false, error: error.message || 'Internal server error' });
+  }
+});
+
+/**
+ * GET /api/dashboard/modules/:id/chunks?q=&limit=&offset=
+ * The chunks a module was split into (what retrieval searches), in order.
+ */
+router.get('/modules/:id/chunks', requireAuth(), async (req: Request, res: Response) => {
+  const limit = Math.min(Number(req.query.limit) || 50, 500);
+  const offset = Math.max(Number(req.query.offset) || 0, 0);
+  const q = String(req.query.q || '').trim();
+  try {
+    const { data: m, error: mError } = await supabase
+      .from('training_modules').select('*').eq('id', req.params.id).maybeSingle();
+    if (mError) throw mError;
+    if (!m) return res.status(404).json({ success: false, error: 'Module not found' });
+
+    let query = supabase
+      .from('module_chunks')
+      .select('id, chunk_index, content, page_start, page_end, char_count', { count: 'exact' })
+      .eq('module_id', req.params.id)
+      .order('chunk_index', { ascending: true })
+      .range(offset, offset + limit - 1);
+    if (q) query = query.ilike('content', `%${q.replace(/[%_]/g, ' ')}%`);
+
+    const [{ data, error, count }, { count: embeddedCount }] = await Promise.all([
+      query,
+      supabase.from('module_chunks').select('id', { count: 'exact', head: true })
+        .eq('module_id', req.params.id).not('embedding', 'is', null),
+    ]);
+    if (error) throw error;
+
+    res.json({
+      success: true,
+      data: {
+        module: rowToModule(m),
+        chunks: (data || []).map((c: any) => ({
+          id: c.id, chunkIndex: c.chunk_index, content: c.content,
+          pageStart: c.page_start, pageEnd: c.page_end, charCount: c.char_count,
+        })),
+        total: count ?? 0, embeddedCount: embeddedCount ?? 0, limit, offset,
+      },
+    });
+  } catch (error: any) {
+    console.error('Get module chunks error:', error);
+    res.status(500).json({ success: false, error: error.message || 'Internal server error' });
+  }
+});
+
+/**
+ * GET /api/dashboard/issues/:id/ai-answer
+ * The teacher's question, the synthesized answer, its source chunks and the
+ * confidence / retrieval signals.
+ */
+router.get('/issues/:id/ai-answer', requireAuth(), requireAdminOrHigher(), async (req: Request, res: Response) => {
+  try {
+    const { data: issue, error } = await supabase
+      .from('issues')
+      .select('*, teachers(name, email, cluster), issue_ai_answers(*), personalized_training(id, module_id, training_module, status, adaptation_metadata, training_modules(title))')
+      .eq('id', req.params.id)
+      .maybeSingle();
+    if (error) throw error;
+    if (!issue) return res.status(404).json({ success: false, error: 'Issue not found' });
+
+    const a = firstRow(issue.issue_ai_answers);
+    const training = firstRow(issue.personalized_training);
+    res.json({
+      success: true,
+      data: {
+        issue: {
+          id: issue.id, category: issue.category, description: issue.description, status: issue.status,
+          cluster: issue.cluster, createdAt: issue.created_at,
+          teacherName: issue.teachers?.name, teacherEmail: issue.teachers?.email,
+        },
+        aiAnswer: a ? {
+          question: a.question, answer: a.answer, status: a.status, confidence: a.confidence,
+          sources: a.sources || [], signals: a.signals || {}, model: a.model, createdAt: a.created_at,
+        } : null,
+        training: training ? {
+          id: training.id, moduleId: training.module_id, status: training.status,
+          title: training.training_modules?.title || training.training_module,
+          assignedBy: training.adaptation_metadata?.source || null,
+        } : null,
+      },
+    });
+  } catch (error: any) {
+    console.error('Get issue AI answer error:', error);
+    res.status(500).json({ success: false, error: error.message || 'Internal server error' });
+  }
+});
+
+/** POST /api/dashboard/issues/:id/ai-answer/regenerate: run retrieval + answer again */
+router.post('/issues/:id/ai-answer/regenerate', requireAuth(), requireAdminOrHigher(), async (req: Request, res: Response) => {
+  const { data: issue } = await supabase.from('issues').select('id, teacher_id').eq('id', req.params.id).maybeSingle();
+  if (!issue) return res.status(404).json({ success: false, error: 'Issue not found' });
+  req.body = { teacher_id: issue.teacher_id, issue_id: issue.id };
+  return forwardToAI(req, res, '/api/issue-to-training');
 });
 
 // ─────────────────────────────────────────────────────────────────────────────

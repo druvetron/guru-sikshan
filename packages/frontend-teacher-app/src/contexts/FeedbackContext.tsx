@@ -126,7 +126,7 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
 
       const newFeedback: Feedback = { ...toFeedback(result.issue), aiResponse: result.aiResponse ?? undefined };
       // The AI may already have assigned a training, which changes the status
-      if (result.aiResponse) newFeedback.status = 'training_assigned';
+      if (result.aiResponse?.assignedModule) newFeedback.status = 'training_assigned';
 
       setFeedbacks(prev => [newFeedback, ...prev]);
       setIsLoading(false);

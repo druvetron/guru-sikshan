@@ -31,10 +31,26 @@ ai-personalization (Flask, :5001) ────────────── Sup
 - Partners get separate scoped tokens through `/api/public/auth/token`.
 - All Supabase tables have RLS on with no policies, so only the service-role key (server side) can touch data.
 
-**Module uploads (replacement for RAGFlow)**
+**Module uploads and RAG (replacement for RAGFlow)**
 - The file goes to the private Storage bucket `training-modules`.
-- PDF text is extracted into `training_modules.full_content`.
-- The lesson planner and partner chat do a plain-text search over that content to ground Gemini.
+- PDF text is extracted page by page into `training_modules.full_content`.
+- The AI service splits it into ~1,000-character chunks with page numbers (`module_chunks`)
+  and embeds them with `gemini-embedding-001` (pgvector, 768 dims). Embedding runs in the
+  background. A free-tier Gemini key allows about 100 chunks a minute, so a 280-page book
+  takes about 5 minutes. Progress is shown on the module page.
+- Retrieval is hybrid: Postgres full-text search plus embedding similarity, fused by rank.
+  A chunk is used only if similarity ≥ 0.70, or ≥ 0.63 with enough of the question's key terms.
+  Contents-page chunks are skipped.
+- If no chunk passes, or Gemini finds that the chunks do not answer the question, the answer is
+  "I don't have enough information in the provided context to answer this question." and no
+  sources are returned.
+- A teacher issue gets a grounded answer with citations. The issue's answer, sources, confidence
+  and retrieval signals are saved in `issue_ai_answers`.
+- Dashboard: **Modules → View chunks** lists a module's chunks (with **Re-index**).
+  **Issues → View** shows the question, answer, source chunks and signals.
+- The lesson planner and partner chat use the same retrieval.
+- Modules uploaded before chunking existed are chunked when the AI service starts. To get page
+  numbers for them, click **Re-index**.
 
 ## Setup
 
@@ -85,7 +101,7 @@ See `.env.example`. These are required:
 - `SUPABASE_URL`
 - `SUPABASE_SERVICE_ROLE_KEY`
 - `JWT_SECRET`
-- `GEMINI_API_KEY`, which the AI features need. Without it the issue flow falls back to a fixed message.
+- `GEMINI_API_KEY`, which the AI features need. Without it retrieval uses keywords only and no answers are written.
 
 ## Notes
 

@@ -20,13 +20,12 @@ from typing import Any, Dict, List, Optional
 from flask import Blueprint, jsonify, request
 
 import settings
-from passages import best_passages
+import rag
 from jwt_auth import require_admin_or_higher, require_jwt
 from supabase_client import db
 
 lesson_bp = Blueprint("lesson", __name__, url_prefix="/api/lesson")
 
-MAX_CONTEXT_CHARS_PER_MODULE = 3000
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Internal helpers
@@ -44,23 +43,22 @@ def _clean_gemini_json(text: str) -> Dict[str, Any]:
     return json.loads(raw)
 
 def _module_context(class_name: str, subject: str, topic: str, board: str, limit: int = 3):
-    """Return (context_text, modules_used) built from Supabase module text."""
-    modules = db.search_modules_for_context(board=board, subject=subject,
-                                            class_name=class_name, topic=topic, limit=limit)
-    pieces, used = [], []
-    for m in modules:
-        body = (m.get("full_content") or m.get("description") or "").strip()
-        if not body:
-            continue
-        # Long modules (whole books) are searched passage by passage
-        passages = best_passages(body, topic, max_chars=MAX_CONTEXT_CHARS_PER_MODULE)
-        if not passages:
-            continue
-        excerpt = "\n...\n".join(passages)
-        pieces.append(f"[{m.get('title', 'Module')}]\n{excerpt}")
-        used.append({"id": m.get("id"), "title": m.get("title")})
-    if not pieces:
+    """
+    Return (context_text, chunks_used) from the stored module chunks (RAG).
+    Only chunks that pass the relevance threshold are used; an unrelated topic
+    gets no context and the plan is written from general knowledge.
+    """
+    query = " ".join(x for x in (topic, subject, class_name) if x)
+    r = rag.retrieve(query, k=limit)
+    if not r["sufficient"]:
         return "", []
+    pieces, used = [], []
+    for src in r["sources"]:
+        pages = f" (p. {src['page_start']})" if src.get("page_start") else ""
+        pieces.append(f"[{src['document']}{pages}]\n{src['content']}")
+        used.append({"id": src["module_id"], "title": src["document"], "chunk_id": src["chunk_id"],
+                     "chunk_index": src["chunk_index"], "page_start": src.get("page_start"),
+                     "similarity": src.get("similarity")})
     return "\n\nReference material from uploaded training modules:\n" + "\n---\n".join(pieces), used
 
 

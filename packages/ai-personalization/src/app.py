@@ -5,7 +5,9 @@ No RAGFlow. Gemini is the only LLM; Supabase is the only data store.
 
 Blueprints / routes
   /health
-  /api/issue-to-training          issue → competency gap → module → personalized message
+  /api/issue-to-training          issue → RAG answer from module chunks (sources, confidence)
+                                  → training assignment
+  /api/modules/<id>/index         (re)build a module's chunks + embeddings
   /api/analyze-issues/<teacher>   keyword-based gap analysis of a teacher's issues
   /api/analyze-cluster/<cluster>  common issues in a cluster
   /api/analyze-teacher-gaps       assessment-score gap analysis (ml_engine)
@@ -16,6 +18,7 @@ Blueprints / routes
 """
 import settings  # noqa: F401  (must be first: loads env)
 
+import threading
 import traceback
 
 from flask import Flask, g, jsonify, request
@@ -29,6 +32,7 @@ from resource_routes import resource_bp
 from routes.public_auth_routes import public_auth_bp
 from routes.public_chat_routes import public_chat_bp
 from supabase_client import db
+import rag
 
 app = Flask(__name__)
 CORS(app)
@@ -114,8 +118,16 @@ module helps, and give one practical tip they can try in class tomorrow. No head
 @require_jwt(auth_required=True)
 def issue_to_training():
     """
-    Turn a teacher-reported issue into a personalized training assignment.
+    Answer a teacher's issue from the uploaded modules and assign a training.
     Body: { teacher_id, issue_id }
+
+    1. RAG: retrieve the most relevant chunks; if none pass the relevance
+       threshold the answer is the fixed "not enough information" sentence and
+       no sources are returned.
+    2. The answer, sources, confidence and retrieval signals are stored in
+       issue_ai_answers (shown on the admin dashboard).
+    3. Training: the module the answer came from; otherwise a module mapped
+       from the issue's keywords; otherwise none (the issue stays pending).
     """
     try:
         data = request.json or {}
@@ -133,38 +145,69 @@ def issue_to_training():
         if not issue or issue.get("teacher_id") != teacher_id:
             return jsonify(error="Issue not found"), 404
 
-        # 1. Gaps from this issue first, then from the teacher's history
-        issue_gaps = feedback_analyzer._match_issue_to_gaps((issue.get("description") or "").lower())
-        history = feedback_analyzer.analyze_teacher_feedback(teacher_id)
-        inferred_gaps = sorted(issue_gaps, key=issue_gaps.get, reverse=True) or history.get("inferred_gaps") or []
-        if not inferred_gaps:
-            inferred_gaps = ["classroom_management"]
-        gap = inferred_gaps[0]
+        question = (issue.get("description") or "").strip()
 
-        # 2. Pick a module for that gap
-        module = db.get_module_for_competency(gap) or {
-            "id": None, "title": gap.replace("_", " ").title() + " Basics", "description": "",
-        }
+        # 1-2. Grounded answer from module chunks
+        try:
+            result = rag.answer_question(question, k=3)
+        except Exception as e:
+            traceback.print_exc()
+            result = {"question": question, "answer": rag.INSUFFICIENT_ANSWER, "status": "error",
+                      "confidence": 0.0, "confidence_label": "none", "sources": [],
+                      "signals": {"error": str(e)[:300]}, "model": None}
+        db.save_issue_ai_answer(issue_id, result)
 
-        # 3. Personalized message
-        message = _personalized_message(teacher, issue, gap, module)
+        # 3. Training assignment
+        module, message, gaps = None, None, []
+        if result["status"] == "answered" and result["sources"]:
+            cited = result["signals"].get("cited_sources") or [1]
+            top = result["sources"][cited[0] - 1]
+            module = db.get_base_training_module(top["module_id"])
+            message = result["answer"]
+        else:
+            issue_gaps = feedback_analyzer._match_issue_to_gaps(question.lower())
+            gaps = sorted(issue_gaps, key=issue_gaps.get, reverse=True)
+            if gaps:
+                module = db.get_module_for_competency(gaps[0])
+                if module:
+                    message = _personalized_message(teacher, issue, gaps[0], module)
 
-        # 4. Save and update the issue
-        db.save_personalized_training(
-            teacher_id=teacher_id, module=module if module.get("id") else {"title": module["title"]},
-            personalized_content=message, issue_id=issue_id,
-            metadata={"inferred_gaps": inferred_gaps, "source": "issue_to_training"},
-        )
-        db.set_issue_status(issue_id, "training_assigned")
+        if module:
+            db.save_personalized_training(
+                teacher_id=teacher_id, module=module, personalized_content=message, issue_id=issue_id,
+                metadata={"inferred_gaps": gaps, "source": "rag" if not gaps else "keyword_mapping",
+                          "ai_status": result["status"]},
+            )
+            db.set_issue_status(issue_id, "training_assigned")
 
         return jsonify(
             success=True,
-            assigned_module=module["title"],
-            module_id=module.get("id"),
-            inferred_gaps=inferred_gaps,
-            priority=history.get("priority", "low"),
+            answer=result["answer"],
+            answer_status=result["status"],
+            confidence=result["confidence"],
+            confidence_label=result["confidence_label"],
+            sources=[{k: s[k] for k in ("n", "document", "page_start", "page_end", "chunk_index", "similarity")}
+                     for s in result["sources"]],
+            cited_sources=result["signals"].get("cited_sources") or [],
+            assigned_module=module["title"] if module else None,
+            module_id=module.get("id") if module else None,
+            inferred_gaps=gaps,
             personalized_message=message,
         )
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify(error=str(e)), 500
+
+
+@app.route("/api/modules/<module_id>/index", methods=["POST"])
+@require_jwt(auth_required=True)
+@require_admin_or_higher()
+def index_module_route(module_id):
+    """(Re)build chunks + embeddings for one module."""
+    try:
+        return jsonify(success=True, **rag.index_module(module_id))
+    except ValueError as e:
+        return jsonify(error=str(e)), 404
     except Exception as e:
         traceback.print_exc()
         return jsonify(error=str(e)), 500
@@ -183,6 +226,7 @@ def internal_error(error):
 
 # Seed default keyword mappings once at startup (no-op if present)
 db.initialize_default_mappings()
+threading.Thread(target=rag.index_unindexed_modules, daemon=True).start()
 
 if __name__ == "__main__":
     print(f"\n[AI] Personalization service on {settings.HOST}:{settings.PORT}")

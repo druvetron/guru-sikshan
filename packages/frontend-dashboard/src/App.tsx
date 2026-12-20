@@ -15,6 +15,8 @@ import Issues          from "./pages/Issues";
 import UploadModules   from "./pages/UploadModules";
 import LessonPlanner   from "./pages/LessonPlanner";
 import NotFound        from "./pages/NotFound";
+import ModuleDetail    from "./pages/ModuleDetail";
+import IssueDetail     from "./pages/IssueDetail";
 import { AdminManagement } from '@/pages/AdminManagement';
 
 const queryClient = new QueryClient();
@@ -42,8 +44,10 @@ function AppRoutes() {
       <Route path="/"        element={<Dashboard  onLogout={logout} />} />
       <Route path="/teachers" element={<Teachers  onLogout={logout} />} />
       <Route path="/issues"   element={<Issues    onLogout={logout} />} />
+      <Route path="/issues/:id" element={<IssueDetail onLogout={logout} />} />
       <Route path="/feedback" element={<Feedback  onLogout={logout} />} />
       <Route path="/modules"  element={<UploadModules />} />
+      <Route path="/modules/:id" element={<ModuleDetail onLogout={logout} />} />
       <Route path="/lessons"  element={<LessonPlanner onLogout={logout} />} />
       <Route path="/admins"   element={<AdminManagement onLogout={logout} />} />
       <Route path="*"         element={<NotFound />} />

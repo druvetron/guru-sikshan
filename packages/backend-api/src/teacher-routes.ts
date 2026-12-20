@@ -110,29 +110,52 @@ router.get('/issues/:id', ...teacherOnly, async (req: Request, res: Response) =>
   }
 });
 
-/** GET /api/teacher/issues/:id/ai-response — training the AI assigned for this issue */
+/** Short source list a teacher sees: the cited documents + pages, no chunk text or scores */
+function teacherSources(sources: any[] = [], cited: number[] = []) {
+  const used = cited.length ? sources.filter((src: any) => cited.includes(src.n)) : sources;
+  return used.map((src: any) => ({
+    n: src.n,
+    document: src.document,
+    pageStart: src.page_start ?? null,
+    pageEnd: src.page_end ?? null,
+  }));
+}
+
+/**
+ * GET /api/teacher/issues/:id/ai-response
+ * The AI answer for this issue (grounded in uploaded modules, or the
+ * "not enough information" sentence) and the training assigned, if any.
+ */
 router.get('/issues/:id/ai-response', ...teacherOnly, async (req: Request, res: Response) => {
   const teacherId = getUser(req)!.user_id;
   try {
-    const { data, error } = await supabase
-      .from('personalized_training')
-      .select('*, training_modules(id, title)')
-      .eq('issue_id', req.params.id)
-      .eq('teacher_id', teacherId)
-      .order('created_at', { ascending: false })
-      .limit(1);
+    const { data: issue } = await supabase
+      .from('issues').select('id').eq('id', req.params.id).eq('teacher_id', teacherId).maybeSingle();
+    if (!issue) return res.status(404).json({ success: false, error: 'Issue not found' });
 
+    const [{ data: answer }, { data: trainings, error }] = await Promise.all([
+      supabase.from('issue_ai_answers').select('answer, status, confidence, sources, signals')
+        .eq('issue_id', req.params.id).maybeSingle(),
+      supabase.from('personalized_training').select('*, training_modules(id, title)')
+        .eq('issue_id', req.params.id).eq('teacher_id', teacherId)
+        .order('created_at', { ascending: false }).limit(1),
+    ]);
     if (error) throw error;
-    const row = data?.[0];
-    if (!row) return res.json({ success: true, aiResponse: null });
+
+    const row = trainings?.[0];
+    if (!answer && !row) return res.json({ success: true, aiResponse: null });
 
     res.json({
       success: true,
       aiResponse: {
-        assigned_module: row.training_modules?.title || row.training_module || 'Training module',
-        suggestion: row.personalized_content || '',
-        module_id: row.module_id,
-        status: row.status,
+        answer: answer?.answer || null,
+        answerStatus: answer?.status || null,
+        confidenceLabel: answer?.signals?.confidence_label || null,
+        sources: teacherSources(answer?.sources, answer?.signals?.cited_sources),
+        assigned_module: row ? (row.training_modules?.title || row.training_module || 'Training module') : null,
+        suggestion: row?.personalized_content || '',
+        module_id: row?.module_id || null,
+        status: row?.status || null,
       },
     });
   } catch (error) {
@@ -186,10 +209,13 @@ router.post('/issues', ...teacherOnly, async (req: Request, res: Response) => {
       if (aiRes.ok) {
         const aiData: any = await aiRes.json();
         aiResponse = {
+          answer: aiData.answer,
+          answerStatus: aiData.answer_status,
+          confidenceLabel: aiData.confidence_label,
+          sources: teacherSources(aiData.sources, aiData.cited_sources),
           suggestion: aiData.personalized_message,
           assignedModule: aiData.assigned_module,
           inferredGaps: aiData.inferred_gaps,
-          priority: aiData.priority || 'medium',
         };
       } else {
         console.warn('[Teacher] AI service returned', aiRes.status);

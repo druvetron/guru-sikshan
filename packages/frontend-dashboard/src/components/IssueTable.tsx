@@ -239,6 +239,7 @@ export function IssueTable({ issues, loading, onStatusChange, onView, onDelete }
                   <tr key={issue.id} className="group">
                     <td>
                       <p className="font-medium text-foreground">{issue.teacherName || 'Unknown'}</p>
+                      <p className="max-w-xs truncate text-xs text-foreground/80" title={issue.description}>{issue.description}</p>
                       {issue.teacherEmail && (
                         <p className="text-xs text-muted-foreground">{issue.teacherEmail}</p>
                       )}
@@ -256,6 +257,13 @@ export function IssueTable({ issues, loading, onStatusChange, onView, onDelete }
                         <StatusIcon size={12} />
                         {issue.status.replace('_', ' ')}
                       </span>
+                      {issue.aiAnswerStatus && (
+                        <span className={`mt-1 block w-fit text-xs ${issue.aiAnswerStatus === 'answered' ? 'text-emerald-700' : 'text-amber-700'}`}>
+                          AI: {issue.aiAnswerStatus === 'answered'
+                            ? `answered${issue.aiConfidence != null ? ` · ${Math.round(Number(issue.aiConfidence) * 100)}%` : ''}`
+                            : issue.aiAnswerStatus === 'insufficient_context' ? 'not enough info' : 'error'}
+                        </span>
+                      )}
                     </td>
                     <td className="text-muted-foreground">
                       {formatDate(issue.createdAt)}

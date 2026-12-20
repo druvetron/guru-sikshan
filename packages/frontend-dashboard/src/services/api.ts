@@ -77,6 +77,8 @@ export interface Issue {
   updatedAt: string;
   trainingRating?: number;
   trainingComment?: string;
+  aiAnswerStatus?: 'answered' | 'insufficient_context' | 'error' | null;
+  aiConfidence?: number | null;
 }
 
 
@@ -139,8 +141,71 @@ export interface TrainingModule {
   versionLabel?: string | null;
   status: ModuleStatus;
   uploaderAdminId?: string | null;
+  chunkCount?: number;
+  pageCount?: number | null;
+  embeddingModel?: string | null;
+  embeddingStatus?: 'pending' | 'in_progress' | 'done' | 'failed' | 'skipped' | null;
+  embeddingError?: string | null;
+  indexedAt?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+// ─── RAG (module chunks + issue AI answers) ─────────────────────────────────
+
+export interface ModuleChunk {
+  id: string;
+  chunkIndex: number;
+  content: string;
+  pageStart: number | null;
+  pageEnd: number | null;
+  charCount: number;
+}
+
+export interface ModuleChunksPage {
+  module: TrainingModule;
+  chunks: ModuleChunk[];
+  total: number;
+  embeddedCount: number;
+  limit: number;
+  offset: number;
+}
+
+export interface AnswerSource {
+  n: number;
+  chunk_id: string;
+  module_id: string;
+  document: string;
+  file_name?: string | null;
+  chunk_index: number;
+  page_start: number | null;
+  page_end: number | null;
+  content: string;
+  similarity: number | null;
+  keyword_coverage: number | null;
+  matched_terms: string[];
+  text_rank: number | null;
+  vector_rank: number | null;
+  rrf_score: number | null;
+  judged_by?: 'similarity' | 'keywords';
+}
+
+export interface IssueAiAnswer {
+  issue: {
+    id: string; category: string; description: string; status: string; cluster: string | null;
+    createdAt: string; teacherName?: string; teacherEmail?: string;
+  };
+  aiAnswer: {
+    question: string;
+    answer: string;
+    status: 'answered' | 'insufficient_context' | 'error';
+    confidence: number | null;
+    sources: AnswerSource[];
+    signals: Record<string, any>;
+    model: string | null;
+    createdAt: string;
+  } | null;
+  training: { id: string; moduleId: string | null; status: string; title: string; assignedBy: string | null } | null;
 }
 
 
@@ -615,6 +680,49 @@ export const api = {
     return json.data?.issues || [];
   },
 
+
+  async getModuleChunks(id: string, opts: { q?: string; limit?: number; offset?: number } = {}): Promise<ModuleChunksPage> {
+    const params = new URLSearchParams();
+    if (opts.q) params.set('q', opts.q);
+    params.set('limit', String(opts.limit ?? 50));
+    params.set('offset', String(opts.offset ?? 0));
+    const res = await fetch(`${API_BASE_URL}/api/dashboard/modules/${id}/chunks?${params}`, {
+      headers: getRequestHeaders(),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(json.error || 'Failed to load chunks');
+    return json.data;
+  },
+
+  async reindexModule(id: string): Promise<any> {
+    const res = await fetch(`${API_BASE_URL}/api/dashboard/modules/${id}/reindex`, {
+      method: 'POST',
+      headers: getRequestHeaders(),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(json.error || json.indexing?.error || 'Re-index failed');
+    return json;
+  },
+
+  async getIssueAiAnswer(id: string): Promise<IssueAiAnswer> {
+    const res = await fetch(`${API_BASE_URL}/api/dashboard/issues/${id}/ai-answer`, {
+      headers: getRequestHeaders(),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(json.error || 'Failed to load AI answer');
+    return json.data;
+  },
+
+  async regenerateIssueAiAnswer(id: string): Promise<void> {
+    const res = await fetch(`${API_BASE_URL}/api/dashboard/issues/${id}/ai-answer/regenerate`, {
+      method: 'POST',
+      headers: getRequestHeaders(),
+    });
+    if (!res.ok) {
+      const json = await res.json().catch(() => ({}));
+      throw new Error(json.error || 'Regenerate failed');
+    }
+  },
 
   async getIssueById(id: string): Promise<Issue | null> {
     const res = await fetch(`${API_BASE_URL}/api/dashboard/issues/${id}`, {

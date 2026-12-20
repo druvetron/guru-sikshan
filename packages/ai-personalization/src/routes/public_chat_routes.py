@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from flask import Blueprint, Response, g, jsonify, request, stream_with_context
 
 import settings
-from passages import best_passages
+import rag
 from middleware.audit_logger import log_request
 from middleware.auth_middleware import require_token
 from middleware.rate_limiter import rate_limit
@@ -60,36 +60,48 @@ def _save_message(session_id: str, role: str, content: str, sources=None) -> Non
 
 
 def _build_prompt(context: dict, history: list, message: str):
-    """Return (prompt, sources) for Gemini."""
-    modules = db.search_modules_for_context(
-        board=context.get("board", ""), subject=context.get("subject", ""),
-        class_name=str(context.get("grade", "")), topic=message[:120], limit=3,
-    )
-    sources, refs = [], []
-    for m in modules:
-        body = (m.get("full_content") or m.get("description") or "").strip()
-        passages = best_passages(body, message, max_chars=2500)
-        if passages:
-            refs.append(f"[{m.get('title')}]\n" + "\n...\n".join(passages))
-            sources.append({"id": m.get("id"), "document_name": m.get("title"), "content": passages[0][:300]})
+    """
+    Return (prompt, sources, sufficient). Sources are the stored module chunks
+    that passed the relevance threshold (RAG). When none did, sufficient is
+    False and the caller answers with rag.INSUFFICIENT_ANSWER without the LLM.
+    """
+    r = rag.retrieve(message, k=3)
+    sources = [{
+        "id": s["module_id"], "document_name": s["document"], "chunk_id": s["chunk_id"],
+        "chunk_index": s["chunk_index"], "page_start": s.get("page_start"), "page_end": s.get("page_end"),
+        "similarity": s.get("similarity"), "content": (s.get("content") or "")[:300],
+    } for s in r["sources"]]
+    if not r["sufficient"]:
+        return "", [], False
 
     profile = ", ".join(f"{k}: {v}" for k, v in context.items()
                         if k in ("role", "grade", "subject", "language", "state", "board") and v)
     convo = "\n".join(f"{h['role'].upper()}: {h['content']}" for h in history)
-    reference_block = ("Reference material from Guru-Sikshan training modules:\n" + "\n---\n".join(refs)) if refs else ""
 
-    prompt = f"""You are Guru-Sikshan, a helpful assistant for Indian school teachers and teacher educators.
-Give practical, classroom-ready answers. Prefer low-resource activities. If you are unsure, say so.
-Reply in the user's language when it is clear from their message{f' (profile: {profile})' if profile else ''}.
+    prompt = f"""You are Guru-Sikshan, an assistant for Indian school teachers and teacher educators.
+Answer ONLY from the numbered context passages below and cite them like [1] or [2][3].
+Give practical, classroom-ready answers. Reply in the user's language when it is clear from their
+message{f' (profile: {profile})' if profile else ''}.
+The question may word things differently from the context; if the context covers the same idea,
+answer from it. Only if nothing in the context helps, reply with exactly this sentence and nothing else:
+{rag.INSUFFICIENT_ANSWER}
 
-{reference_block}
+Context:
+{rag._context_block(r["sources"])}
 
 Conversation so far:
 {convo}
 
 USER: {message}
 ASSISTANT:"""
-    return prompt, sources
+    return prompt, sources, True
+
+
+def _normalise(answer: str, sources: list):
+    """If the model said the context is not enough, return the fixed sentence and no sources."""
+    if not answer or ("enough information" in answer.lower() and len(answer) < 220):
+        return rag.INSUFFICIENT_ANSWER, []
+    return answer, sources
 
 
 def _read_message_body():
@@ -159,8 +171,12 @@ def send_message():
         return jsonify({"error": err}), 401
 
     try:
-        prompt, sources = _build_prompt(session_row.get("context_json") or {}, _history(session_id), message)
-        answer = settings.gemini_model(temperature=0.4).generate_content(prompt).text.strip()
+        prompt, sources, sufficient = _build_prompt(session_row.get("context_json") or {}, _history(session_id), message)
+        if sufficient:
+            answer = settings.gemini_model(temperature=0.3).generate_content(prompt).text.strip()
+            answer, sources = _normalise(answer, sources)
+        else:
+            answer = rag.INSUFFICIENT_ANSWER
     except Exception as e:
         log_request("/chat/message", 502, start, str(e))
         return jsonify({"error": "upstream_error", "message": "LLM call failed", "details": str(e)}), 502
@@ -188,16 +204,23 @@ def send_message_stream():
     if err:
         return jsonify({"error": err}), 401
 
-    prompt, sources = _build_prompt(session_row.get("context_json") or {}, _history(session_id), message)
+    prompt, sources, sufficient = _build_prompt(session_row.get("context_json") or {}, _history(session_id), message)
 
     def generate():
+        nonlocal sources
         parts = []
         try:
-            for chunk in settings.gemini_model(temperature=0.4).generate_content(prompt, stream=True):
+            if not sufficient:
+                parts.append(rag.INSUFFICIENT_ANSWER)
+                yield f"data: {json.dumps({'delta': rag.INSUFFICIENT_ANSWER})}\n\n"
+                yield f"data: {json.dumps({'sources': []})}\n\n"
+                return
+            for chunk in settings.gemini_model(temperature=0.3).generate_content(prompt, stream=True):
                 text = getattr(chunk, "text", "") or ""
                 if text:
                     parts.append(text)
                     yield f"data: {json.dumps({'delta': text})}\n\n"
+            _, sources = _normalise("".join(parts), sources)
             yield f"data: {json.dumps({'sources': sources})}\n\n"
         except Exception as e:
             yield f"data: {json.dumps({'error': str(e)})}\n\n"

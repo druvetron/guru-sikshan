@@ -6,9 +6,19 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { StatusBadge } from '@/components/ui/status-badge';
 import { CategoryBadge } from '@/components/ui/category-badge';
-import { ArrowLeft, MapPin, Calendar, Sparkles, PlayCircle } from 'lucide-react';
+import { ArrowLeft, MapPin, Calendar, Sparkles, PlayCircle, MessageSquareText, Info, BookOpen } from 'lucide-react';
 import { format } from 'date-fns';
 import { API_URL, authHeaders } from '@/lib/api';
+
+/** [document, sorted unique pages] for the "From" list */
+function groupSources(sources: { document: string; pageStart: number | null }[]): [string, number[]][] {
+  const byDoc = new Map<string, Set<number>>();
+  for (const s of sources) {
+    if (!byDoc.has(s.document)) byDoc.set(s.document, new Set());
+    if (s.pageStart) byDoc.get(s.document)!.add(s.pageStart);
+  }
+  return [...byDoc].map(([doc, pages]) => [doc, [...pages].sort((a, b) => a - b)]);
+}
 
 export default function FeedbackDetail() {
   const { id } = useParams<{ id: string }>();
@@ -59,43 +69,66 @@ export default function FeedbackDetail() {
           <StatusBadge status={feedback.status} />
         </div>
 
-        {/* ✅ AI TRAINING CARD (Guaranteed to Show) */}
-        <Card className="mb-6 border-blue-200 bg-blue-50/50 dark:border-blue-800 dark:bg-blue-900/20">
+        {/* AI answer from the uploaded modules */}
+        <Card className={`mb-4 ${aiResponse?.answerStatus === 'answered'
+          ? 'border-emerald-200 bg-emerald-50/50 dark:border-emerald-800 dark:bg-emerald-900/20'
+          : 'border-amber-200 bg-amber-50/50 dark:border-amber-800 dark:bg-amber-900/20'}`}>
           <CardHeader className="pb-2">
-            <CardTitle className="flex items-center gap-2 text-base text-blue-700 dark:text-blue-300">
-              <Sparkles className="h-5 w-5" />
-              Recommended Training
+            <CardTitle className="flex items-center gap-2 text-base">
+              {aiResponse?.answerStatus === 'answered'
+                ? <><MessageSquareText className="h-5 w-5 text-emerald-700" /> Answer</>
+                : <><Info className="h-5 w-5 text-amber-700" /> Answer</>}
             </CardTitle>
           </CardHeader>
-          <CardContent className="space-y-4">
+          <CardContent className="space-y-3">
             {loadingAI ? (
-              <div className="text-sm text-muted-foreground">Finding best module...</div>
-            ) : !aiResponse ? (
-              <div className="text-sm text-muted-foreground">
-                No training has been assigned for this issue yet. Check back later.
-              </div>
+              <div className="text-sm text-muted-foreground">Looking in the training material...</div>
+            ) : !aiResponse?.answer ? (
+              <div className="text-sm text-muted-foreground">No answer yet. Check back later.</div>
             ) : (
               <>
-                <p className="text-sm text-foreground font-medium">
-                  {aiResponse.assigned_module}
+                <p className="whitespace-pre-wrap text-sm leading-relaxed text-foreground">
+                  {aiResponse.answer.replace(/\s?\[(\d+)\]/g, '')}
                 </p>
-                <p className="text-xs text-muted-foreground">
-                  {aiResponse.suggestion ||
-                    `Based on your report ("${feedback.description.substring(0, 30)}..."), this module is recommended.`}
-                </p>
-                
-                {/* 🚀 THE BUTTON (Updated to pass feedbackId) */}
-                <Button 
-                  className="w-full bg-blue-600 hover:bg-blue-700 text-white"
-                  onClick={() => navigate(`/training/demo-module?feedbackId=${id}`)}
-                >
-                  <PlayCircle className="mr-2 h-4 w-4" />
-                  Start Training Module
-                </Button>
+                {aiResponse.sources?.length > 0 && (
+                  <div className="border-t border-emerald-200/70 pt-2 text-xs text-muted-foreground">
+                    <p className="mb-1 font-medium">From</p>
+                    <ul className="space-y-0.5">
+                      {groupSources(aiResponse.sources).map(([doc, pages]) => (
+                        <li key={doc} className="flex items-start gap-1.5">
+                          <BookOpen className="mt-0.5 h-3 w-3 shrink-0" />
+                          <span>{doc}{pages.length ? `, p. ${pages.join(', ')}` : ''}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
               </>
             )}
           </CardContent>
         </Card>
+
+        {/* Training assigned for this issue */}
+        {aiResponse?.assigned_module && (
+          <Card className="mb-6 border-blue-200 bg-blue-50/50 dark:border-blue-800 dark:bg-blue-900/20">
+            <CardHeader className="pb-2">
+              <CardTitle className="flex items-center gap-2 text-base text-blue-700 dark:text-blue-300">
+                <Sparkles className="h-5 w-5" />
+                Recommended Training
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <p className="text-sm text-foreground font-medium">{aiResponse.assigned_module}</p>
+              <Button
+                className="w-full bg-blue-600 hover:bg-blue-700 text-white"
+                onClick={() => navigate(`/training/demo-module?feedbackId=${id}`)}
+              >
+                <PlayCircle className="mr-2 h-4 w-4" />
+                Start Training Module
+              </Button>
+            </CardContent>
+          </Card>
+        )}
 
         {/* Original Description */}
         <Card className="mb-4">

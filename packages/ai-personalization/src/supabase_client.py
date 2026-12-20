@@ -4,13 +4,11 @@ supabase_client.py: server-side Supabase access for the AI service.
 Schema (see /supabase/migrations): teachers.cluster is text, teacher-reported
 problems live in `issues`, and personalized_training links back via issue_id.
 """
-import re
 from typing import Any, Dict, List, Optional
 
 from supabase import Client, create_client
 
 import settings
-from passages import keywords as _keywords
 
 DEFAULT_MAPPINGS = [
     ("behavior", "classroom_management", 0.85), ("discipline", "classroom_management", 0.85),
@@ -146,65 +144,21 @@ class SupabaseDB:
             print(f"[db] Error fetching module for competency: {e}")
         return None
 
-    def search_modules_for_context(self, board: str, subject: str, class_name: str,
-                                   topic: str, limit: int = 3) -> List[Dict[str, Any]]:
-        """
-        Plain-text replacement for the old RAGFlow retrieval: find modules whose
-        title/description/content mention the topic, ranked by metadata match.
-        """
-        # A short topic ("Photosynthesis") is searched as a phrase; a long one
-        # (a chat question) is split into keywords. Only letters/digits/spaces go
-        # into the filter, since commas and brackets break PostgREST's or=().
-        clean = lambda t: re.sub(r"[^\w\s-]", " ", t or "").strip()
-        keywords = _keywords(topic)
-        if len(clean(topic).split()) <= 3:
-            terms = [t for t in {clean(topic), clean(subject)} if t]
-        else:
-            terms = keywords + ([clean(subject)] if clean(subject) else [])
-        candidates: Dict[str, Dict[str, Any]] = {}
-        try:
-            for term in terms:
-                like = f"%{term}%"
-                r = (self.client.table("training_modules")
-                     .select("id, title, description, board, subject_areas, class_grades, full_content")
-                     .or_(f"title.ilike.{like},description.ilike.{like},full_content.ilike.{like}")
-                     .limit(20).execute())
-                for row in r.data or []:
-                    candidates[row["id"]] = row
-        except Exception as e:
-            print(f"[db] Module context search failed: {e}")
-            return []
-
-        topic_l, subject_l = topic.lower(), subject.lower()
-        grade = "".join(ch for ch in class_name if ch.isdigit())
-
-        def score(row: Dict[str, Any]) -> int:
-            s = 0
-            text = f"{row.get('title', '')} {row.get('description', '')}".lower()
-            if topic_l and topic_l in text:
-                s += 3
-            if topic_l and topic_l in (row.get("full_content") or "").lower():
-                s += 2
-            if board and (row.get("board") or "").lower() == board.lower():
-                s += 2
-            if any(subject_l == str(x).lower() for x in (row.get("subject_areas") or [])):
-                s += 1
-            if grade and any(grade == "".join(c for c in str(x) if c.isdigit()) for x in (row.get("class_grades") or [])):
-                s += 1
-            content = (row.get("full_content") or "").lower()
-            for kw in keywords:
-                if kw in text:
-                    s += 2
-                elif kw in content:
-                    s += 1
-            return s
-
-        return sorted(candidates.values(), key=score, reverse=True)[:limit]
-
     def save_personalized_training(self, teacher_id: str, module: Optional[Dict[str, Any]],
                                    personalized_content: str, issue_id: Optional[str] = None,
                                    metadata: Optional[Dict[str, Any]] = None):
         try:
+            if issue_id:
+                # one training per issue: regenerating the answer updates it instead of adding another
+                existing = (self.client.table("personalized_training").select("id")
+                            .eq("issue_id", issue_id).eq("teacher_id", teacher_id).limit(1).execute().data)
+                if existing:
+                    return self.client.table("personalized_training").update({
+                        "module_id": module.get("id") if module else None,
+                        "training_module": module.get("title") if module else None,
+                        "personalized_content": personalized_content,
+                        "adaptation_metadata": metadata or {},
+                    }).eq("id", existing[0]["id"]).execute().data
             return self.client.table("personalized_training").insert({
                 "teacher_id": teacher_id,
                 "module_id": module.get("id") if module else None,
@@ -218,6 +172,23 @@ class SupabaseDB:
         except Exception as e:
             print(f"[db] Error saving personalized training: {e}")
             return None
+
+    def save_issue_ai_answer(self, issue_id: str, result: Dict[str, Any]) -> None:
+        """Store (or replace) the RAG answer for an issue."""
+        try:
+            self.client.table("issue_ai_answers").upsert({
+                "issue_id": issue_id,
+                "question": result.get("question") or "",
+                "answer": result.get("answer") or "",
+                "status": result.get("status") or "error",
+                "confidence": result.get("confidence"),
+                "sources": result.get("sources") or [],
+                "signals": {**(result.get("signals") or {}),
+                            "confidence_label": result.get("confidence_label")},
+                "model": result.get("model"),
+            }, on_conflict="issue_id").execute()
+        except Exception as e:
+            print(f"[db] Error saving AI answer: {e}")
 
 
 db = SupabaseDB()
