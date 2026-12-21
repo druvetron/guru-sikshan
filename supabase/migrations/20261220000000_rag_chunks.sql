@@ -58,6 +58,8 @@ alter table public.issue_ai_answers enable row level security;
 
 -- Full-text candidates. `q` is a to_tsquery string built by the AI service,
 -- e.g. 'unicef | defin | life | skill'.
+-- dropped first so this file can run again after 20261221 changed the return columns
+drop function if exists public.search_chunks_text(text, integer);
 create or replace function public.search_chunks_text(q text, match_count integer default 40)
 returns table (
   id uuid, module_id uuid, chunk_index integer, content text,
@@ -87,6 +89,7 @@ as $$
 $$;
 
 -- Nearest chunks by embedding (cosine similarity, 1 = identical).
+drop function if exists public.match_chunks_vector(extensions.vector, integer);
 create or replace function public.match_chunks_vector(query_embedding extensions.vector(768), match_count integer default 40)
 returns table (
   id uuid, module_id uuid, chunk_index integer, content text,

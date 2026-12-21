@@ -42,9 +42,10 @@ export const assistantLimiter = rateLimit({
 });
 
 // ── Login lockout ────────────────────────────────────────────────────────────
-// Wrong passwords are counted per email and per IP. After loginMaxFailures
-// failures inside the window, further attempts are refused with HTTP 429 until
-// the oldest failure leaves the window. In memory: fine for one backend
+// Wrong passwords are counted per email and per IP. An email is locked after
+// loginMaxFailures failures inside the window; an IP only after
+// loginMaxFailuresPerIp, because a whole school often shares one IP address.
+// Locked attempts get HTTP 429 until the oldest failure leaves the window. In memory: fine for one backend
 // instance; use a shared store (Redis) if you run several.
 
 const failures = new Map<string, number[]>();
@@ -66,7 +67,8 @@ export function loginLockout(req: Request, res: Response, next: NextFunction) {
   const windowMs = config.loginWindowMinutes * 60 * 1000;
   for (const key of keysFor(req)) {
     const list = recent(key);
-    if (list.length >= config.loginMaxFailures) {
+    const max = key.startsWith('ip:') ? config.loginMaxFailuresPerIp : config.loginMaxFailures;
+    if (list.length >= max) {
       const retryAfter = Math.ceil((list[0] + windowMs - Date.now()) / 1000);
       res.setHeader('Retry-After', String(retryAfter));
       return res.status(429).json({

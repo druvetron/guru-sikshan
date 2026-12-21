@@ -106,6 +106,7 @@ router.post('/:id/change-password', requireAuth(), async (req: Request, res: Res
       });
     }
 
+    if (String(newPassword).length < 8) return res.status(400).json({ success: false, error: 'Passwords need at least 8 characters.' });
     const newPasswordHash = await bcrypt.hash(newPassword, 10);
 
     await supabase
@@ -183,6 +184,7 @@ router.post('/', requireAuth(), requireSuperAdmin(), async (req: Request, res: R
       });
     }
 
+    if (String(password).length < 8) return res.status(400).json({ success: false, error: 'Passwords need at least 8 characters.' });
     const password_hash = await bcrypt.hash(password, 10);
 
     const { data: admin, error } = await supabase
@@ -358,6 +360,7 @@ router.post('/teachers', requireAuth(), requireAdminOrHigher(), async (req: Requ
       });
     }
 
+    if (String(password).length < 8) return res.status(400).json({ success: false, error: 'Passwords need at least 8 characters.' });
     const passwordHash = await bcrypt.hash(password, 10);
 
     const { data, error } = await supabase
@@ -412,6 +415,7 @@ router.put('/teachers/:id', requireAuth(), requireAdminOrHigher(), async (req: R
     if (typeof req.body.isActive === 'boolean') updateData.is_active = req.body.isActive;
 
     if (password) {
+      if (String(password).length < 8) return res.status(400).json({ success: false, error: 'Passwords need at least 8 characters.' });
       updateData.password_hash = await bcrypt.hash(password, 10);
     }
 
@@ -533,6 +537,10 @@ router.delete('/teachers/:id', requireAuth(), requireAdminOrHigher(), async (req
 router.get('/logs/:adminId', requireAuth(), async (req: Request, res: Response) => {
   const { adminId } = req.params;
   const { limit = '50', offset = '0' } = req.query;
+  const user = (req as any).user;
+  if (user.user_id !== adminId && user.role !== 'super_admin') {
+    return res.status(403).json({ success: false, error: "Only a super admin can read another admin's activity" });
+  }
 
   try {
     const { data: logs, error } = await supabase

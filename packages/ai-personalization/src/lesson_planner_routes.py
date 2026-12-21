@@ -207,8 +207,8 @@ def generate_lesson():
             context_chunks_used=len(modules_used),
             saved_id=saved_id,
         )
-    except settings.LLMNotConfigured as e:
-        return jsonify(error=str(e)), 503
+    except (settings.LLMNotConfigured, settings.ModelBusy, settings.BudgetExceeded) as e:
+        return jsonify(error=str(e) or "The AI model is not available right now."), 503
     except json.JSONDecodeError as e:
         traceback.print_exc()
         return jsonify(error=f"Gemini JSON parse error: {e}"), 500
@@ -293,8 +293,8 @@ Generate {num_mcq} MCQs, {num_short_answer} short-answer, {num_activity} activit
         }).eq("id", plan_id).execute()
 
         return jsonify(success=True, assignment=assignment, plan_id=plan_id)
-    except settings.LLMNotConfigured as e:
-        return jsonify(error=str(e)), 503
+    except (settings.LLMNotConfigured, settings.ModelBusy, settings.BudgetExceeded) as e:
+        return jsonify(error=str(e) or "The AI model is not available right now."), 503
     except json.JSONDecodeError as e:
         traceback.print_exc()
         return jsonify(error=f"Gemini JSON parse error: {e}"), 500

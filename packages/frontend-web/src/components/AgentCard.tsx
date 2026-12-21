@@ -18,11 +18,21 @@ function esc(s: unknown): string {
   return clean(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]!));
 }
 
+/** Model output as a list, even when it sent a single value or nothing. */
+function list(x: unknown): any[] {
+  return Array.isArray(x) ? x : x == null || x === '' ? [] : [x];
+}
+
+/** "[1] [3]" from a model-supplied cite list; anything that is not a whole number is dropped. */
+function citesHtml(cite: unknown): string {
+  return (Array.isArray(cite) ? cite : []).map(Number).filter(Number.isInteger).map((n) => `[${n}]`).join(' ');
+}
+
 function sourcesHtml(cite: number[] | undefined, chunks: PinnedChunk[]): string {
-  const used = chunks.filter((c) => !cite?.length || cite.includes(c.n));
+  const used = chunks.filter((c) => !Array.isArray(cite) || !cite.length || cite.map(Number).includes(c.n));
   if (!used.length) return '';
   return `<h3>Sources</h3><ol>${used.map((c) =>
-    `<li>[${c.n}] ${esc(c.document)}${pagesOf(c) ? `, ${esc(pagesOf(c))}` : ''}${c.heading ? ` — ${esc(c.heading)}` : ''}</li>`).join('')}</ol>`;
+    `<li>[${Number(c.n) || ''}] ${esc(c.document)}${pagesOf(c) ? `, ${esc(pagesOf(c))}` : ''}${c.heading ? ` — ${esc(c.heading)}` : ''}</li>`).join('')}</ol>`;
 }
 
 /** A self-contained HTML page for printing or saving. */
@@ -31,19 +41,19 @@ export function cardHtml(agent: string, card: any, chunks: PinnedChunk[]): strin
   if (agent === 'lesson_plan') {
     body = `<h1>${esc(card.title || 'Lesson plan')}</h1>
 <p class="meta">${[card.grade && `Class: ${esc(card.grade)}`, card.duration_minutes && `${esc(card.duration_minutes)} minutes`].filter(Boolean).join(' · ')}</p>
-${card.objectives?.length ? `<h3>Objectives</h3><ul>${card.objectives.map((o: string) => `<li>${esc(o)}</li>`).join('')}</ul>` : ''}
-${card.materials?.length ? `<h3>Materials</h3><ul>${card.materials.map((o: string) => `<li>${esc(o)}</li>`).join('')}</ul>` : ''}
+${list(card.objectives).length ? `<h3>Objectives</h3><ul>${list(card.objectives).map((o: string) => `<li>${esc(o)}</li>`).join('')}</ul>` : ''}
+${list(card.materials).length ? `<h3>Materials</h3><ul>${list(card.materials).map((o: string) => `<li>${esc(o)}</li>`).join('')}</ul>` : ''}
 <h3>Steps</h3><table><tr><th>Min</th><th>Activity</th><th>Source</th></tr>
-${(card.steps || []).map((s: any) => `<tr><td>${esc(s.minutes)}</td><td>${esc(s.activity)}</td><td>${(s.cite || []).map((n: number) => `[${n}]`).join(' ')}</td></tr>`).join('')}</table>
+${list(card.steps).map((s: any) => `<tr><td>${esc(s.minutes)}</td><td>${esc(s.activity)}</td><td>${citesHtml(s.cite)}</td></tr>`).join('')}</table>
 ${card.assessment ? `<h3>Assessment</h3><p>${esc(card.assessment)}</p>` : ''}`;
   } else if (agent === 'worksheet') {
     body = `<h1>${esc(card.title || 'Worksheet')}</h1>
 <p>Name: ____________________ &nbsp; Class: ________ &nbsp; Date: __________</p>
 ${card.instructions ? `<p><em>${esc(card.instructions)}</em></p>` : ''}
-<ol class="q">${(card.questions || []).map((q: any) => `<li><p>${esc(q.question)}</p>${
-      q.options?.length ? `<ul class="opts">${q.options.map((o: string) => `<li>☐ ${esc(o)}</li>`).join('')}</ul>` : '<div class="lines"></div>'}</li>`).join('')}</ol>
-<div class="answers"><h3>Answer key (for the teacher)</h3><ol>${(card.questions || []).map((q: any) =>
-      `<li>${esc(q.answer)} ${(q.cite || []).map((n: number) => `[${n}]`).join(' ')}</li>`).join('')}</ol></div>`;
+<ol class="q">${list(card.questions).map((q: any) => `<li><p>${esc(q.question)}</p>${
+      list(q.options).length ? `<ul class="opts">${list(q.options).map((o: string) => `<li>☐ ${esc(o)}</li>`).join('')}</ul>` : '<div class="lines"></div>'}</li>`).join('')}</ol>
+<div class="answers"><h3>Answer key (for the teacher)</h3><ol>${list(card.questions).map((q: any) =>
+      `<li>${esc(q.answer)} ${citesHtml(q.cite)}</li>`).join('')}</ol></div>`;
   } else if (agent === 'translator') {
     body = `<h1>हिंदी अनुवाद</h1><p style="white-space:pre-wrap">${esc(card.text)}</p>`;
   } else {
@@ -79,8 +89,9 @@ export function downloadCard(agent: string, card: any, chunks: PinnedChunk[]) {
   URL.revokeObjectURL(url);
 }
 
-function Cites({ cite, onCite }: { cite?: number[]; onCite?: (n: number) => void }) {
-  if (!cite?.length) return null;
+function Cites({ cite: raw, onCite }: { cite?: unknown; onCite?: (n: number) => void }) {
+  const cite = [...new Set(list(raw).map(Number).filter(Number.isInteger))];
+  if (!cite.length) return null;
   return (
     <span className="ml-1 inline-flex gap-1">
       {cite.map((n) => (
@@ -111,20 +122,20 @@ export function AgentCard({ agent, card, chunks, onCite }: AgentCardProps) {
         <p className="text-xs text-muted-foreground">
           {[card.grade && `Class ${card.grade}`, card.duration_minutes && `${card.duration_minutes} min`].filter(Boolean).join(' · ')}
         </p>
-        {card.objectives?.length > 0 && (
+        {list(card.objectives).length > 0 && (
           <><p className="mt-3 font-medium">Objectives</p>
-            <ul className="list-disc pl-5">{card.objectives.map((o: string, i: number) => <li key={i}>{clean(o)}</li>)}</ul></>
+            <ul className="list-disc pl-5">{list(card.objectives).map((o: string, i: number) => <li key={i}>{clean(o)}</li>)}</ul></>
         )}
-        {card.materials?.length > 0 && (
+        {list(card.materials).length > 0 && (
           <><p className="mt-3 font-medium">Materials</p>
-            <ul className="list-disc pl-5">{card.materials.map((o: string, i: number) => <li key={i}>{clean(o)}</li>)}</ul></>
+            <ul className="list-disc pl-5">{list(card.materials).map((o: string, i: number) => <li key={i}>{clean(o)}</li>)}</ul></>
         )}
         <p className="mt-3 font-medium">Steps</p>
         <ol className="space-y-1.5">
-          {(card.steps || []).map((s: any, i: number) => (
+          {list(card.steps).map((s: any, i: number) => (
             <li key={i} className="flex gap-3">
-              <span className="w-12 shrink-0 text-xs font-medium text-muted-foreground">{s.minutes} min</span>
-              <span>{clean(s.activity)}<Cites cite={s.cite} onCite={onCite} /></span>
+              <span className="w-12 shrink-0 text-xs font-medium text-muted-foreground">{clean(s?.minutes)} min</span>
+              <span>{clean(s?.activity)}<Cites cite={s?.cite} onCite={onCite} /></span>
             </li>
           ))}
         </ol>
@@ -140,13 +151,13 @@ export function AgentCard({ agent, card, chunks, onCite }: AgentCardProps) {
         <h4 className="mt-1 text-base font-semibold">{clean(card.title)}</h4>
         {card.instructions && <p className="text-muted-foreground">{clean(card.instructions)}</p>}
         <ol className="mt-3 list-decimal space-y-2 pl-5">
-          {(card.questions || []).map((q: any, i: number) => (
+          {list(card.questions).map((q: any, i: number) => (
             <li key={i}>
-              {clean(q.question)}<Cites cite={q.cite} onCite={onCite} />
-              {q.options?.length > 0 && (
-                <ul className="mt-1 list-[lower-alpha] pl-5 text-muted-foreground">{q.options.map((o: string, j: number) => <li key={j}>{clean(o)}</li>)}</ul>
+              {clean(q?.question)}<Cites cite={q?.cite} onCite={onCite} />
+              {list(q.options).length > 0 && (
+                <ul className="mt-1 list-[lower-alpha] pl-5 text-muted-foreground">{list(q.options).map((o: string, j: number) => <li key={j}>{clean(o)}</li>)}</ul>
               )}
-              {q.answer && <p className="mt-0.5 text-xs text-muted-foreground">Answer: {clean(q.answer)}</p>}
+              {q?.answer && <p className="mt-0.5 text-xs text-muted-foreground">Answer: {clean(q.answer)}</p>}
             </li>
           ))}
         </ol>

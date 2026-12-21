@@ -20,6 +20,7 @@ async function main() {
   if (!name || !email || !password) {
     throw new Error('--name, --email and --password are required');
   }
+  if (password.length < 8) throw new Error('Passwords need at least 8 characters.');
   const password_hash = await bcrypt.hash(password, 10);
 
   if (type === 'admin') {

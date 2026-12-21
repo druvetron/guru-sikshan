@@ -13,8 +13,9 @@
 
 	# Everything (web app, /api, /api/public for partners) goes through the web
 	# container, which forwards /api on the private network.
+	# flush_interval -1 streams assistant answers as they are written
 	reverse_proxy web:80 {
-		flush_interval -1   # stream assistant answers as they are written
+		flush_interval -1
 	}
 
 	log {

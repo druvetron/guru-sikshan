@@ -8,6 +8,7 @@ Answers are grounded on matching training-module text from Supabase (no RAGFlow)
 import json
 import os
 import time
+import traceback
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -178,8 +179,12 @@ def send_message():
         else:
             answer = rag.INSUFFICIENT_ANSWER
     except Exception as e:
-        log_request("/chat/message", 502, start, str(e))
-        return jsonify({"error": "upstream_error", "message": "LLM call failed", "details": str(e)}), 502
+        traceback.print_exc()
+        if settings.is_busy_error(e):
+            log_request("/chat/message", 503, start, "model_busy")
+            return jsonify({"error": "model_busy", "message": settings.MODEL_BUSY_MESSAGE}), 503
+        log_request("/chat/message", 502, start, str(e)[:300])
+        return jsonify({"error": "upstream_error", "message": "The answer could not be produced. Please try again."}), 502
 
     _save_message(session_id, "user", message)
     _save_message(session_id, "assistant", answer, sources)
@@ -223,7 +228,9 @@ def send_message_stream():
             _, sources = _normalise("".join(parts), sources)
             yield f"data: {json.dumps({'sources': sources})}\n\n"
         except Exception as e:
-            yield f"data: {json.dumps({'error': str(e)})}\n\n"
+            traceback.print_exc()
+            msg = settings.MODEL_BUSY_MESSAGE if settings.is_busy_error(e) else "The answer could not be produced. Please try again."
+            yield f"data: {json.dumps({'error': msg})}\n\n"
         finally:
             if parts:
                 _save_message(session_id, "user", message)

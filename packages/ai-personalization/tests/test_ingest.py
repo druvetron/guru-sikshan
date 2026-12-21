@@ -90,3 +90,13 @@ def test_real_book():
     assert sum(1 for c in content if c["heading"]) > len(content) * 0.5
     assert book[162] == 155 and book[19] == 10       # printed numbers, not PDF pages
     assert not content[50]["content"].startswith("1\n")
+
+
+def test_one_page_pdf_keeps_its_page_number():
+    chunks = ingest.chunk_pages(["Activity 1: Quiet Signal\n" + "Raise your hand and wait. " * 20], paged=True)
+    assert chunks[0]["page_start"] == 1
+
+
+def test_broken_pdf_gets_a_plain_message():
+    with pytest.raises(ValueError, match="could not be opened"):
+        ingest.extract_pdf_pages(b"%PDF-1.4\n" + b"garbage " * 50, use_ocr=False)

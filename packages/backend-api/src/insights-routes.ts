@@ -55,9 +55,12 @@ function since(days: unknown): string {
   return new Date(Date.now() - d * 24 * 3600 * 1000).toISOString();
 }
 
-function csvCell(v: unknown): string {
-  const s = v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v);
-  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+export function csvCell(v: unknown): string {
+  let s = v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v);
+  // Text that starts like a formula (=, +, -, @) would run in Excel; a leading ' keeps it text.
+  // Numbers such as -3 are left alone.
+  if (typeof v === 'string' && /^[=+\-@\t\r]/.test(s) && !/^-?\d+(\.\d+)?$/.test(s)) s = `'${s}`;
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
 function toCsv(rows: Record<string, unknown>[], columns: string[]): string {

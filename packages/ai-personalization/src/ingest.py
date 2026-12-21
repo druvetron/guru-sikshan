@@ -117,7 +117,14 @@ def extract_pdf_pages(data: bytes, use_ocr: bool = True) -> Tuple[List[str], Dic
     """
     import pymupdf
 
-    doc = pymupdf.open(stream=data, filetype="pdf")
+    unreadable = ("This PDF could not be opened: it may be damaged or password-protected. "
+                  "Save or export it again as a PDF and upload the new file.")
+    try:
+        doc = pymupdf.open(stream=data, filetype="pdf")
+    except Exception as e:
+        raise ValueError(unreadable) from e
+    if doc.needs_pass or doc.page_count == 0:
+        raise ValueError(unreadable)
     ocr_ok = use_ocr and _ocr_available()
     pages: List[str] = []
     report: Dict[str, Any] = {"empty": [], "ocr": [], "garbled": [], "printed_numbers": []}
@@ -283,13 +290,15 @@ def _unit_label_first(page_lines: List[str]) -> List[str]:
     return page_lines
 
 
-def chunk_pages(pages: List[str], book_pages: Optional[List[Optional[int]]] = None) -> List[Dict[str, Any]]:
+def chunk_pages(pages: List[str], book_pages: Optional[List[Optional[int]]] = None,
+                paged: Optional[bool] = None) -> List[Dict[str, Any]]:
     """
     Overlapping chunks of ~CHUNK_TARGET_CHARS. A Unit/Chapter/Activity heading
     starts a new chunk (once the current one has some text) and is recorded as
     the chunk's heading, e.g. "Unit 7 › Activity 5: I-Message".
     """
-    has_pages = len(pages) > 1
+    # pasted text has no pages; a PDF has, even a one-page one
+    has_pages = paged if paged is not None else len(pages) > 1
     book_pages = book_pages or [None] * len(pages)
     lines: List[Tuple[Optional[int], str, Optional[str]]] = []   # (page, line, heading if this line is one)
     for i, page in enumerate(pages, start=1):
@@ -447,8 +456,9 @@ def run(job_id: str, module_id: str, source: str) -> None:
             raise ValueError("No text could be read from this module. " + " ".join(warnings))
 
         _job(job_id, stage="chunking")
+        paged = source == "pdf" or len(pages) > 1
         book_pages = book_page_numbers(printed) if len(pages) > 1 else [None] * len(pages)
-        chunks = chunk_pages(pages, book_pages)
+        chunks = chunk_pages(pages, book_pages, paged=paged)
         if not chunks:
             raise ValueError("The text produced no chunks.")
         has_book_pages = any(b is not None for b in book_pages)
@@ -468,7 +478,7 @@ def run(job_id: str, module_id: str, source: str) -> None:
             "seconds": round(time.time() - t0, 1),
         }
         _module(module_id, full_content=full_content, file_hash=file_hash, chunk_count=len(chunks),
-                page_count=len(pages) if len(pages) > 1 else None, embedding_model=None,
+                page_count=len(pages) if paged else None, embedding_model=None,
                 embedding_status=status, embedding_error=None, indexed_at=_now(),
                 ingestion_status="ready", ingestion_report=summary)
         _job(job_id, status="ready", stage="embedding" if status == "pending" else "done",

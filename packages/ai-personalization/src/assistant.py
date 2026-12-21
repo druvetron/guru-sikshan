@@ -196,7 +196,10 @@ def _chat_events(chunks, history, message) -> Iterator[str]:
     except settings.BudgetExceeded:
         yield done("error", rag.BUSY_ANSWER, None)
     except Exception as e:
-        yield done("error", f"The assistant could not answer right now ({str(e)[:100]}).")
+        if settings.is_busy_error(e):
+            yield done("error", settings.MODEL_BUSY_MESSAGE, None)
+        else:
+            yield done("error", f"The assistant could not answer right now ({str(e)[:100]}).")
 
 
 @assistant_bp.route("/api/assistant/chat", methods=["POST"])
@@ -342,9 +345,13 @@ def run_agent(agent: str, chunks: List[Dict[str, Any]], history: List[Dict[str, 
     try:
         raw = settings.gemini_model(json_output=True, temperature=0.3).generate_content(prompt).text
         data = _json_from(raw) or {}
-    except settings.BudgetExceeded:
-        return {**base, "status": "error", "card": None, "text": rag.BUSY_ANSWER, "cited": [],
-                "latency_ms": int((time.time() - t0) * 1000)}
+    except (settings.BudgetExceeded, settings.ModelBusy) as e:
+        if agent == "escalation":
+            data = {"summary": instruction or "The teacher asked for help from a mentor."}
+        else:
+            text = rag.BUSY_ANSWER if isinstance(e, settings.BudgetExceeded) else settings.MODEL_BUSY_MESSAGE
+            return {**base, "status": "error", "card": None, "text": text, "cited": [],
+                    "latency_ms": int((time.time() - t0) * 1000)}
     except Exception as e:
         if agent == "escalation":
             data = {"summary": instruction or "The teacher asked for help from a mentor."}

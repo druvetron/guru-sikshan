@@ -83,9 +83,10 @@ class GeminiModel:
                 resp = _client.models.generate_content(model=GEMINI_MODEL, contents=prompt, config=self._config)
                 return _Chunk(resp.text or "")
             except Exception as e:
-                busy = any(code in str(e) for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED"))
-                if not busy or attempt == 2:
+                if not is_busy_error(e):
                     raise
+                if attempt == 2:
+                    raise ModelBusy(MODEL_BUSY_MESSAGE) from e
                 time.sleep(2 * (attempt + 1))
 
 
@@ -95,6 +96,18 @@ class LLMNotConfigured(RuntimeError):
 
 class BudgetExceeded(RuntimeError):
     pass
+
+
+MODEL_BUSY_MESSAGE = "The AI model is busy right now. Please try again in a minute."
+
+
+class ModelBusy(RuntimeError):
+    """Gemini kept answering 503/429 after the retries."""
+
+
+def is_busy_error(e: Exception) -> bool:
+    return isinstance(e, ModelBusy) or any(
+        code in str(e) for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED"))
 
 
 def count_llm_call(kind: str = "calls") -> None:

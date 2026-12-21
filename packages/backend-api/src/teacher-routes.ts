@@ -251,6 +251,9 @@ router.patch('/trainings/:id/progress', ...teacherOnly, async (req: Request, res
   const teacherId = getUser(req)!.user_id;
   const pct = Math.max(0, Math.min(100, Number(req.body?.completionPercentage ?? 0)));
   const status = req.body?.status || (pct >= 100 ? 'completed' : 'in_progress');
+  if (!['assigned', 'in_progress', 'completed'].includes(status)) {
+    return res.status(400).json({ success: false, error: 'status must be assigned, in_progress or completed' });
+  }
   try {
     const { data, error } = await supabase
       .from('personalized_training')
@@ -276,9 +279,16 @@ router.post('/training-feedback', ...teacherOnly, async (req: Request, res: Resp
     strengths, improvements, stillHasIssue, needsAdditionalSupport,
   } = req.body || {};
 
-  if (!rating) return res.status(400).json({ success: false, error: 'rating is required' });
+  if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+    return res.status(400).json({ success: false, error: 'rating must be a whole number from 1 to 5' });
+  }
 
   try {
+    if (assignmentId) {
+      const { data: own } = await supabase.from('personalized_training').select('id')
+        .eq('id', assignmentId).eq('teacher_id', user.user_id).maybeSingle();
+      if (!own) return res.status(404).json({ success: false, error: 'Training not found' });
+    }
     const { data: t } = await supabase.from('teachers').select('name').eq('id', user.user_id).single();
     const { data, error } = await supabase
       .from('training_feedback')

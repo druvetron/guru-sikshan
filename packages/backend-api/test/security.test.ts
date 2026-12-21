@@ -39,11 +39,21 @@ test('the 6th wrong login within 15 minutes gets HTTP 429', () => {
   assert.equal(res.statusCode, 429);
   assert.ok(Number(res.headers['Retry-After']) > 0);
 
-  // another account from another network is not affected
-  const other = fakeReqRes('someone@example.org', '10.0.0.2');
+  // another teacher at the same school (same IP) can still sign in
+  const sameSchool = fakeReqRes('someone@example.org', '10.0.0.1');
   let ok = false;
-  loginLockout(other.req, other.res, () => { ok = true; });
+  loginLockout(sameSchool.req, sameSchool.res, () => { ok = true; });
   assert.ok(ok);
+});
+
+test('an IP is locked only after many wrong passwords across accounts', () => {
+  resetLoginFailures();
+  for (let i = 0; i < 50; i++) recordLoginFailure(fakeReqRes(`t${i}@example.org`, '10.0.0.9').req);
+  const { req, res } = fakeReqRes('fresh@example.org', '10.0.0.9');
+  let passed = false;
+  loginLockout(req, res, () => { passed = true; });
+  assert.equal(passed, false);
+  assert.equal(res.statusCode, 429);
 });
 
 test('PDF signature check looks at the bytes, not the name', () => {
@@ -80,4 +90,14 @@ test('reads are retried after a dropped connection ("TypeError: terminated")', a
   } finally {
     server.close();
   }
+});
+
+test('CSV export keeps spreadsheet formulas as text', async () => {
+  const { csvCell } = await import('../src/insights-routes.js');
+  assert.equal(csvCell('=HYPERLINK("http://x","click")'), `"'=HYPERLINK(""http://x"",""click"")"`);
+  assert.equal(csvCell('+91 phone'), "'+91 phone");
+  assert.equal(csvCell('@SUM(A1)'), "'@SUM(A1)");
+  assert.equal(csvCell(-3), '-3');
+  assert.equal(csvCell('-3.5'), '-3.5');
+  assert.equal(csvCell('How do I, um, start?'), '"How do I, um, start?"');
 });

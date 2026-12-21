@@ -557,6 +557,9 @@ Answer:"""
     except settings.BudgetExceeded:
         return {**base, "answer": BUSY_ANSWER, "status": "error", "synthesis_ms": int((time.time() - t0) * 1000)}
     except Exception as e:
+        if settings.is_busy_error(e):
+            return {**base, "answer": settings.MODEL_BUSY_MESSAGE, "status": "error",
+                    "synthesis_ms": int((time.time() - t0) * 1000)}
         return {**base, "answer": f"The AI model could not answer right now ({str(e)[:120]}).",
                 "status": "error", "synthesis_ms": int((time.time() - t0) * 1000)}
 

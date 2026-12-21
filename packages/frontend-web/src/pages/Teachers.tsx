@@ -350,8 +350,8 @@ export function Teachers({ onLogout }: TeachersProps) {
                     value={formData.password}
                     onChange={(e) => setFormData({ ...formData, password: e.target.value })}
                     className="input-field"
-                    placeholder="Minimum 6 characters"
-                    minLength={6}
+                    placeholder="At least 8 characters"
+                    minLength={8}
                   />
                   <p className="mt-1 text-xs text-muted-foreground">
                     Teacher should change this on first login
@@ -462,7 +462,7 @@ export function Teachers({ onLogout }: TeachersProps) {
                     onChange={(e) => setFormData({ ...formData, password: e.target.value })}
                     className="input-field"
                     placeholder="Leave blank to keep current password"
-                    minLength={6}
+                    minLength={8}
                   />
                   <p className="mt-1 text-xs text-muted-foreground">
                     Only fill this if you want to reset the password

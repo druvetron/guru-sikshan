@@ -65,6 +65,7 @@ export const config = {
   // Login lockout: after LOGIN_MAX_FAILURES wrong passwords within the window,
   // further attempts get HTTP 429 until the window passes.
   loginMaxFailures: num('LOGIN_MAX_FAILURES', 5),
+  loginMaxFailuresPerIp: num('LOGIN_MAX_FAILURES_PER_IP', 50),
   loginWindowMinutes: num('LOGIN_WINDOW_MINUTES', 15),
   uploadMaxMb: num('UPLOAD_MAX_MB', 50),
   // Assistant limits per teacher
