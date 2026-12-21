@@ -15,6 +15,8 @@
 import { Router, Request, Response } from 'express';
 import bcrypt from 'bcrypt';
 import { supabase } from './supabaseClient.js';
+import { handleLogin, revokeAllRefreshTokens } from './auth-routes.js';
+import { loginLockout, validateBody, schemas } from './security.js';
 import { requireAuth, requireSuperAdmin, requireAdminOrHigher, signToken, getUser } from './auth.js';
 
 const router = Router();
@@ -23,82 +25,9 @@ const router = Router();
 // Admin Authentication (PUBLIC)
 // ─────────────────────────────────────────────────────────────────────────────
 
-router.post('/auth/login', async (req: Request, res: Response) => {
-  const { email, password } = req.body;
-
-  if (!email || !password) {
-    return res.status(400).json({
-      success: false,
-      error: 'Email and password are required'
-    });
-  }
-
-  try {
-    const { data: admin, error } = await supabase
-      .from('admins')
-      .select('*')
-      .eq('email', email)
-      .eq('is_active', true)
-      .single();
-
-    if (error || !admin) {
-      return res.status(401).json({
-        success: false,
-        error: 'Invalid credentials'
-      });
-    }
-
-    const isValidPassword = await bcrypt.compare(password, admin.password_hash);
-
-    if (!isValidPassword) {
-      return res.status(401).json({
-        success: false,
-        error: 'Invalid credentials'
-      });
-    }
-
-    // Update last login and log activity
-    await supabase
-      .from('admins')
-      .update({ last_login: new Date().toISOString() })
-      .eq('id', admin.id);
-
-    await supabase.from('admin_activity_logs').insert({
-      admin_id: admin.id,
-      action: 'login',
-      ip_address: req.ip,
-    });
-
-    // Generate JWT token
-    const token = signToken({
-      user_id: admin.id,
-      email: admin.email,
-      role: admin.role,
-      permissions: admin.permissions,
-    });
-
-    const { password_hash, ...adminData } = admin;
-
-    res.json({
-      success: true,
-      message: 'Login successful',
-      accToken: token,
-      admin: {
-        id: adminData.id,
-        name: adminData.name,
-        email: adminData.email,
-        role: adminData.role,
-        permissions: adminData.permissions,
-      }
-    });
-  } catch (error) {
-    console.error('[Admin] Login error:', error);
-    res.status(500).json({
-      success: false,
-      error: 'Internal server error'
-    });
-  }
-});
+// Kept for older clients: same handler as POST /api/auth/login
+router.post('/auth/login', loginLockout, validateBody(schemas.login), (req: Request, res: Response) =>
+  handleLogin(req, res, 'admin'));
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Admin Profile Management (AUTHENTICATED)
@@ -186,6 +115,8 @@ router.post('/:id/change-password', requireAuth(), async (req: Request, res: Res
         updated_at: new Date().toISOString()
       })
       .eq('id', id);
+    // A new password signs the account out on every other device
+    await revokeAllRefreshTokens(String(id));
 
     res.json({ 
       success: true, 
@@ -310,6 +241,7 @@ router.put('/:id', requireAuth(), requireSuperAdmin(), async (req: Request, res:
       .single();
 
     if (error) throw error;
+    if (is_active === false || role) await revokeAllRefreshTokens(String(id));
 
     res.json({ 
       success: true, 
@@ -359,7 +291,7 @@ router.get('/teachers', requireAuth(), async (req: Request, res: Response) => {
   try {
     const { data, error } = await supabase
       .from('teachers')
-      .select('id, name, email, cluster, employee_id, created_at, updated_at')
+      .select('id, name, email, cluster, employee_id, created_at, updated_at, is_active, last_login')
       .order('name');
 
     if (error) throw error;
@@ -372,6 +304,8 @@ router.get('/teachers', requireAuth(), async (req: Request, res: Response) => {
       employeeId: t.employee_id,
       createdAt: t.created_at,
       updatedAt: t.updated_at,
+      status: t.is_active === false ? 'inactive' : 'active',
+      lastLogin: t.last_login,
     }));
 
     res.json({ 
@@ -475,6 +409,7 @@ router.put('/teachers/:id', requireAuth(), requireAdminOrHigher(), async (req: R
     if (cluster) updateData.cluster = cluster;
     if (email) updateData.email = email.toLowerCase();
     if (employeeId) updateData.employee_id = employeeId;
+    if (typeof req.body.isActive === 'boolean') updateData.is_active = req.body.isActive;
 
     if (password) {
       updateData.password_hash = await bcrypt.hash(password, 10);
@@ -524,6 +459,7 @@ router.put('/teachers/:id', requireAuth(), requireAdminOrHigher(), async (req: R
       .single();
 
     if (error) throw error;
+    if (password || updateData.is_active === false) await revokeAllRefreshTokens(String(id));
 
     const teacher = {
       id: data.id,

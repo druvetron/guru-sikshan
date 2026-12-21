@@ -7,7 +7,11 @@ Blueprints / routes
   /health
   /api/issue-to-training          issue → RAG answer from module chunks (sources, confidence)
                                   → training assignment
-  /api/modules/<id>/index         (re)build a module's chunks + embeddings
+  /api/modules/<id>/index         re-chunk a module's text now (+ embeddings)
+  /api/modules/<id>/ingest        background ingestion: PDF pages, OCR, chunks, report
+  /api/assistant/*                teacher assistant: first answer, pinned-chunk chat, agents
+  /api/retrieve                   admin retrieval test
+  /api/eval/run                   golden-question evaluation
   /api/analyze-issues/<teacher>   keyword-based gap analysis of a teacher's issues
   /api/analyze-cluster/<cluster>  common issues in a cluster
   /api/analyze-teacher-gaps       assessment-score gap analysis (ml_engine)
@@ -17,6 +21,13 @@ Blueprints / routes
   /api/public/chat/*              partner chat (Gemini)
 """
 import settings  # noqa: F401  (must be first: loads env)
+
+import os
+
+if os.getenv("SENTRY_DSN"):
+    import sentry_sdk  # error tracking, only when a DSN is configured
+    sentry_sdk.init(dsn=os.getenv("SENTRY_DSN"), environment=os.getenv("APP_ENV", "production"),
+                    traces_sample_rate=0.0, send_default_pii=False)
 
 import threading
 import traceback
@@ -32,15 +43,23 @@ from resource_routes import resource_bp
 from routes.public_auth_routes import public_auth_bp
 from routes.public_chat_routes import public_chat_bp
 from supabase_client import db
+from assistant import assistant_bp
+from evaluation import eval_bp
+import ingest
 import rag
 
 app = Flask(__name__)
-CORS(app)
+# Only the configured frontends may call this service from a browser; in
+# production it is not published at all (backend-api calls it on the private
+# Docker network, and Caddy exposes only /api/public/* for partners).
+CORS(app, origins=settings.CORS_ORIGINS)
 
 app.register_blueprint(lesson_bp)
 app.register_blueprint(resource_bp)
 app.register_blueprint(public_auth_bp)
 app.register_blueprint(public_chat_bp)
+app.register_blueprint(assistant_bp)
+app.register_blueprint(eval_bp)
 
 
 def _caller_may_act_for(teacher_id: str) -> bool:
@@ -156,6 +175,7 @@ def issue_to_training():
                       "confidence": 0.0, "confidence_label": "none", "sources": [],
                       "signals": {"error": str(e)[:300]}, "model": None}
         db.save_issue_ai_answer(issue_id, result)
+        rag.log_interaction("issue", question, result, issue_id=issue_id, teacher_id=teacher_id)
 
         # 3. Training assignment
         module, message, gaps = None, None, []
@@ -213,6 +233,23 @@ def index_module_route(module_id):
         return jsonify(error=str(e)), 500
 
 
+@app.route("/api/modules/<module_id>/ingest", methods=["POST"])
+@require_jwt(auth_required=True)
+@require_admin_or_higher()
+def ingest_module_route(module_id):
+    """Queue ingestion: source "pdf" re-reads the stored PDF, "text" re-chunks the text."""
+    body = request.get_json(silent=True) or {}
+    source = "text" if body.get("source") == "text" else "pdf"
+    try:
+        job = ingest.start(module_id, source=source, wait=bool(body.get("wait")))
+        return jsonify(success=True, job=job), 202
+    except ValueError as e:
+        return jsonify(error=str(e)), 404
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify(error=str(e)), 500
+
+
 @app.errorhandler(404)
 def not_found(_error):
     return jsonify(error="Route not found"), 404
@@ -224,9 +261,17 @@ def internal_error(error):
     return jsonify(error="Internal server error"), 500
 
 
-# Seed default keyword mappings once at startup (no-op if present)
-db.initialize_default_mappings()
-threading.Thread(target=rag.index_unindexed_modules, daemon=True).start()
+def _startup() -> None:
+    """Seed keyword mappings and resume interrupted indexing. Runs once per
+    process (gunicorn runs a single worker; see gunicorn.conf.py)."""
+    try:
+        db.initialize_default_mappings()
+    except Exception as e:
+        print(f"[AI] Could not seed keyword mappings: {e}")
+    threading.Thread(target=rag.index_unindexed_modules, daemon=True).start()
+
+
+_startup()
 
 if __name__ == "__main__":
     print(f"\n[AI] Personalization service on {settings.HOST}:{settings.PORT}")

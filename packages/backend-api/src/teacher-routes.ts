@@ -14,6 +14,9 @@
 import { Router, Request, Response } from 'express';
 import bcrypt from 'bcrypt';
 import { supabase } from './supabaseClient.js';
+import { handleLogin, revokeAllRefreshTokens } from './auth-routes.js';
+import { loginLockout, validateBody, schemas } from './security.js';
+import { recordTrainingCpd } from './cpd.js';
 import { config } from './config.js';
 import { requireAuth, requireTeacher, signToken, getUser } from './auth.js';
 
@@ -38,37 +41,9 @@ function toIssue(item: any) {
 // Auth (PUBLIC)
 // ─────────────────────────────────────────────────────────────────────────────
 
-router.post('/auth/login', async (req: Request, res: Response) => {
-  const { email, password } = req.body || {};
-  if (!email || !password) {
-    return res.status(400).json({ success: false, error: 'Email and password are required' });
-  }
-
-  try {
-    const { data: teacher, error } = await supabase
-      .from('teachers')
-      .select('*')
-      .eq('email', String(email).toLowerCase())
-      .single();
-
-    if (error || !teacher || !teacher.password_hash) {
-      return res.status(401).json({ success: false, error: 'Invalid credentials' });
-    }
-
-    const isValidPassword = await bcrypt.compare(password, teacher.password_hash);
-    if (!isValidPassword) {
-      return res.status(401).json({ success: false, error: 'Invalid credentials' });
-    }
-
-    const { password_hash, ...teacherData } = teacher;
-    const token = signToken({ user_id: teacher.id, email: teacher.email, role: 'teacher' }, '7d');
-
-    res.json({ success: true, token, teacher: teacherData });
-  } catch (error) {
-    console.error('[Teacher] Login error:', error);
-    res.status(500).json({ success: false, error: 'Internal server error' });
-  }
-});
+// Kept for older clients: same handler as POST /api/auth/login
+router.post('/auth/login', loginLockout, validateBody(schemas.login), (req: Request, res: Response) =>
+  handleLogin(req, res, 'teacher'));
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Issues (TEACHER)
@@ -80,12 +55,15 @@ router.get('/issues', ...teacherOnly, async (req: Request, res: Response) => {
   try {
     const { data, error } = await supabase
       .from('issues')
-      .select('*')
+      .select('*, assistant_sessions(id)')
       .eq('teacher_id', teacherId)
       .order('created_at', { ascending: false });
 
     if (error) throw error;
-    res.json({ success: true, issues: (data || []).map(toIssue) });
+    res.json({
+      success: true,
+      issues: (data || []).map((i: any) => ({ ...toIssue(i), sessionId: i.assistant_sessions?.[0]?.id || null })),
+    });
   } catch (error) {
     console.error('[Teacher] Get issues error:', error);
     res.status(500).json({ success: false, error: 'Internal server error' });
@@ -283,6 +261,7 @@ router.patch('/trainings/:id/progress', ...teacherOnly, async (req: Request, res
       .single();
 
     if (error || !data) return res.status(404).json({ success: false, error: 'Training not found' });
+    if (data.status === 'completed') await recordTrainingCpd(teacherId, data.id, data.training_module || 'Training');
     res.json({ success: true, training: data });
   } catch (error) {
     res.status(500).json({ success: false, error: 'Internal server error' });
@@ -325,6 +304,23 @@ router.post('/training-feedback', ...teacherOnly, async (req: Request, res: Resp
     console.error('[Teacher] Training feedback error:', error);
     res.status(500).json({ success: false, error: 'Internal server error' });
   }
+});
+
+/** GET /api/teacher/me — the signed-in teacher's profile (incl. consent) */
+router.get('/me', ...teacherOnly, async (req: Request, res: Response) => {
+  const { data } = await supabase.from('teachers')
+    .select('id, name, email, employee_id, cluster, phone, school, subject, experience, consent_at, created_at')
+    .eq('id', getUser(req)!.user_id).maybeSingle();
+  if (!data) return res.status(404).json({ success: false, error: 'Teacher not found' });
+  res.json({ success: true, teacher: data });
+});
+
+/** POST /api/teacher/consent — the teacher accepted the data-use notice */
+router.post('/consent', ...teacherOnly, async (req: Request, res: Response) => {
+  if (req.body?.accepted !== true) return res.status(400).json({ success: false, error: 'accepted must be true' });
+  const at = new Date().toISOString();
+  await supabase.from('teachers').update({ consent_at: at }).eq('id', getUser(req)!.user_id);
+  res.json({ success: true, consentAt: at });
 });
 
 export default router;

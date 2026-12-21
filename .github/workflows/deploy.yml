@@ -1,0 +1,61 @@
+# Deploys to a server over SSH after CI passes on main (staging), or by hand
+# (production). Nothing runs until you add these repository secrets/variables:
+#   secrets:   DEPLOY_SSH_KEY  (private key allowed on the server)
+#   variables: STAGING_HOST, PRODUCTION_HOST, DEPLOY_USER, DEPLOY_PATH
+# The server keeps its own .env (never in the repo). See docs/DEPLOY.md.
+name: Deploy
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Where to deploy
+        type: choice
+        options: [staging, production]
+        default: staging
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.environment || 'staging' }}
+    concurrency: deploy-${{ github.event.inputs.environment || 'staging' }}
+    env:
+      TARGET: ${{ github.event.inputs.environment || 'staging' }}
+    steps:
+      - name: Pick host
+        id: host
+        run: |
+          if [ "$TARGET" = "production" ]; then echo "host=${{ vars.PRODUCTION_HOST }}" >> "$GITHUB_OUTPUT"; else echo "host=${{ vars.STAGING_HOST }}" >> "$GITHUB_OUTPUT"; fi
+      - name: Skip when not configured
+        if: ${{ steps.host.outputs.host == '' }}
+        run: echo "No host configured for $TARGET; nothing deployed." && exit 0
+      - name: Deploy over SSH
+        if: ${{ steps.host.outputs.host != '' }}
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          HOST: ${{ steps.host.outputs.host }}
+          USER_: ${{ vars.DEPLOY_USER }}
+          DIR: ${{ vars.DEPLOY_PATH }}
+          SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          install -m 600 /dev/null key && printf '%s\n' "$SSH_KEY" > key
+          ssh -i key -o StrictHostKeyChecking=accept-new "$USER_@$HOST" bash -se <<EOS
+            set -euo pipefail
+            cd "$DIR"
+            git fetch --quiet origin
+            git checkout --quiet "$SHA"
+            node scripts/check-env.mjs
+            scripts/backup.sh || echo "warning: backup failed"
+            docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build --remove-orphans
+            sleep 20
+            curl -fsS "https://\$(grep -E '^DOMAIN=' .env | cut -d= -f2)/api/health"
+          EOS
+          rm -f key

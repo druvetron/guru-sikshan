@@ -3,10 +3,12 @@
   "private": true,
   "description": "Guru Sikshan monorepo. Each package has its own package.json / lockfile; these scripts are shortcuts.",
   "scripts": {
-    "install:all": "npm --prefix packages/backend-api install && npm --prefix packages/frontend-dashboard install && npm --prefix packages/frontend-teacher-app install",
+    "install:all": "npm --prefix packages/backend-api install && npm --prefix packages/frontend-web install",
+    "check-env": "node scripts/check-env.mjs",
     "dev:backend": "npm --prefix packages/backend-api run dev",
-    "dev:dashboard": "npm --prefix packages/frontend-dashboard run dev",
-    "dev:teacher": "npm --prefix packages/frontend-teacher-app run dev",
-    "build:all": "npm --prefix packages/backend-api run build && npm --prefix packages/frontend-dashboard run build && npm --prefix packages/frontend-teacher-app run build"
+    "dev:web": "npm --prefix packages/frontend-web run dev",
+    "build:all": "npm --prefix packages/backend-api run build && npm --prefix packages/frontend-web run build",
+    "test:backend": "npm --prefix packages/backend-api test",
+    "load-test": "node scripts/load-test.mjs"
   }
 }

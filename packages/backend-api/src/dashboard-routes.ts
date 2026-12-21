@@ -16,12 +16,20 @@
 
 import { Router, Request, Response } from 'express';
 import multer from 'multer';
+import fs from 'fs';
+import os from 'os';
+import crypto from 'crypto';
+import { isPdfSignature } from './security.js';
 import { supabase } from './supabaseClient.js';
 import { config } from './config.js';
 import { requireAuth, requireAdminOrHigher, getUser } from './auth.js';
 
 const router = Router();
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 100 * 1024 * 1024 } });
+// Uploads go to a temp file on disk (not memory), then are streamed to storage.
+const upload = multer({
+  storage: multer.diskStorage({ destination: os.tmpdir() }),
+  limits: { fileSize: config.uploadMaxMb * 1024 * 1024, files: 1 },
+});
 
 // Helper: Convert Supabase row to module object
 function rowToModule(m: any) {
@@ -70,6 +78,9 @@ function rowToModule(m: any) {
     embeddingStatus: m.embedding_status || null,
     embeddingError: m.embedding_error || null,
     indexedAt: m.indexed_at || null,
+    fileHash: m.file_hash || null,
+    ingestionStatus: m.ingestion_status || (m.chunk_count ? 'ready' : null),
+    ingestionReport: m.ingestion_report || {},
     createdAt: m.created_at,
     updatedAt: m.updated_at,
   };
@@ -325,22 +336,34 @@ router.get('/clusters', requireAuth(), async (req: Request, res: Response) => {
 // Training Modules Endpoints (AUTHENTICATED, ADMIN+ FOR WRITES)
 // ─────────────────────────────────────────────────────────────────────────────
 
+// Every column except full_content: a library of big books would otherwise
+// send megabytes of text just to draw the list. GET /modules/:id has the text.
+const MODULE_LIST_COLUMNS =
+  'id, title, description, competency_area, module_type, module_subtype, teacher_material_type, textbook_type, intended_use, audience, audience_tags, resource_format, source_org, source_platform, source_url, education_level, class_grades, subject_areas, state_codes, board, program_tags, medium_tags, language, tags, module_source, target_clusters, contextual_metadata, pdf_storage_path, is_ncert, is_state_specific, file_name, file_size_bytes, edition_label, publication_year, version_label, status, uploader_admin_id, created_at, updated_at, chunk_count, page_count, embedding_model, indexed_at, embedding_status, embedding_error, file_hash, ingestion_status, ingestion_report';
+
 router.get('/modules', requireAuth(), async (req: Request, res: Response) => {
   try {
     const { data, error } = await supabase
       .from('training_modules')
-      .select('*')
+      .select(MODULE_LIST_COLUMNS)
       .order('created_at', { ascending: false });
 
     if (error) throw error;
 
-    const modules = (data || []).map(rowToModule);
+    const modules = (data || []).map((m: any) => ({ ...rowToModule(m), fullContent: undefined }));
 
     res.json({ success: true, data: { modules } });
   } catch (error) {
     console.error('Get modules error:', error);
     res.status(500).json({ success: false, error: 'Internal server error' });
   }
+});
+
+router.get('/modules/:id', requireAuth(), async (req: Request, res: Response) => {
+  const { data, error } = await supabase.from('training_modules').select('*').eq('id', req.params.id).maybeSingle();
+  if (error) return res.status(500).json({ success: false, error: error.message });
+  if (!data) return res.status(404).json({ success: false, error: 'Module not found' });
+  res.json({ success: true, data: { module: rowToModule(data) } });
 });
 
 router.post('/modules', requireAuth(), requireAdminOrHigher(), async (req: Request, res: Response) => {
@@ -390,7 +413,7 @@ router.post('/modules', requireAuth(), requireAdminOrHigher(), async (req: Reque
 
     if (error) throw error;
 
-    if (data.full_content) await indexModule(req, data.id);
+    if (data.full_content) await ingestModule(req, data.id, 'text');
     const module = rowToModule(data);
     console.log('Module created:', module.title);
     res.status(201).json({ success: true, message: 'Module created', data: { module } });
@@ -427,16 +450,23 @@ router.put('/modules/:id', requireAuth(), requireAdminOrHigher(), async (req: Re
       program_tags: programTags || [],
       language: language || 'English',
       tags: tags || [],
-      full_content: fullContent || '',
       target_clusters: targetClusters || [],
       contextual_metadata: contextualMetadata || {},
       is_ncert: isNcert ?? false,
       is_state_specific: isStateSpecific ?? false,
-      file_name: fileName || null,
-      file_size_bytes: fileSizeBytes || null,
       status: status || 'draft',
       updated_at: new Date().toISOString(),
     };
+    // Only touch the text and file fields when the form sent them, so editing a
+    // PDF's details never wipes its extracted text or file name.
+    if (fileName !== undefined) updateData.file_name = fileName || null;
+    if (fileSizeBytes !== undefined) updateData.file_size_bytes = fileSizeBytes || null;
+    let textChanged = false;
+    if (fullContent !== undefined) {
+      const { data: before } = await supabase.from('training_modules').select('full_content').eq('id', id).maybeSingle();
+      textChanged = (before?.full_content || '') !== (fullContent || '');
+      if (textChanged) updateData.full_content = fullContent || '';
+    }
 
     const { data, error } = await supabase
       .from('training_modules')
@@ -447,7 +477,7 @@ router.put('/modules/:id', requireAuth(), requireAdminOrHigher(), async (req: Re
 
     if (error) throw error;
 
-    if (fullContent !== undefined) await indexModule(req, data.id);
+    if (textChanged) await ingestModule(req, data.id, 'text');
     const module = rowToModule(data);
     console.log('[Backend] Module updated:', module.title);
     res.json({ success: true, message: 'Module updated', data: { module } });
@@ -494,41 +524,67 @@ router.delete('/modules/:id', requireAuth(), requireAdminOrHigher(), async (req:
   }
 });
 
-// Upload module with file (create + upload + parse)
-/**
- * Extract plain text from a PDF so the AI service can use it as lesson-planner
- * context (this replaces the old RAGFlow parse step). Non-PDFs return ''.
- */
-async function extractPdfText(buffer: Buffer, mimetype: string, filename: string): Promise<string> {
-  const isPdf = mimetype === 'application/pdf' || filename.toLowerCase().endsWith('.pdf');
-  if (!isPdf) return '';
-  try {
-    const { extractText, getDocumentProxy } = await import('unpdf');
-    const pdf = await getDocumentProxy(new Uint8Array(buffer));
-    // Pages are kept apart with a form feed so chunks can record their page numbers
-    const { text } = await extractText(pdf, { mergePages: false });
-    return (Array.isArray(text) ? text.join('\f') : text).trim();
-  } catch (err) {
-    console.warn('[Backend] PDF text extraction failed (module still saved):', err);
-    return '';
+/** First bytes and SHA-256 of a file on disk, read as a stream. */
+async function inspectFile(filePath: string): Promise<{ head: Buffer; sha256: string }> {
+  const hash = crypto.createHash('sha256');
+  let head = Buffer.alloc(0);
+  for await (const chunk of fs.createReadStream(filePath)) {
+    if (head.length < 8) head = Buffer.concat([head, chunk as Buffer]).subarray(0, 8);
+    hash.update(chunk as Buffer);
   }
+  return { head, sha256: hash.digest('hex') };
 }
 
-// Upload module with file: store in Supabase Storage + extract text + create row
-router.post('/modules/upload', requireAuth(), requireAdminOrHigher(), upload.single('file'), async (req: Request, res: Response) => {
+/**
+ * POST /api/dashboard/modules/upload  (multipart: file + metadata JSON)
+ * Checks the PDF, refuses a file that is already in the library, streams it
+ * to storage, creates the module and queues ingestion (text extraction, OCR
+ * for scanned pages, chunking, embeddings) in the AI service. Returns at once;
+ * the library list shows the ingestion status.
+ */
+router.post('/modules/upload', requireAuth(), requireAdminOrHigher(), (req: Request, res: Response, next) => {
+  upload.single('file')(req, res, (err: any) => {
+    if (err?.code === 'LIMIT_FILE_SIZE') {
+      return res.status(413).json({ success: false, error: `The file is larger than ${config.uploadMaxMb} MB.` });
+    }
+    if (err) return res.status(400).json({ success: false, error: err.message || 'Upload failed' });
+    next();
+  });
+}, async (req: Request, res: Response) => {
+  const file = req.file;
+  const cleanup = () => { if (file?.path) fs.promises.unlink(file.path).catch(() => {}); };
   try {
-    const payload = JSON.parse(req.body.metadata || '{}');
-    const file = req.file;
-
-    if (!payload.title) return res.status(400).json({ success: false, error: 'title is required' });
+    let payload: any;
+    try { payload = JSON.parse(req.body.metadata || '{}'); } catch { payload = null; }
+    if (!payload) { cleanup(); return res.status(400).json({ success: false, error: 'metadata must be JSON' }); }
+    if (!payload.title) { cleanup(); return res.status(400).json({ success: false, error: 'title is required' }); }
     if (!file) return res.status(400).json({ success: false, error: 'file is required' });
 
-    // 1. Store the original file
+    const { head, sha256 } = await inspectFile(file.path);
+    if (!isPdfSignature(head)) {
+      cleanup();
+      return res.status(415).json({ success: false, error: 'This file is not a PDF (its content does not start with %PDF).' });
+    }
+
+    const { data: dup } = await supabase.from('training_modules').select('id, title').eq('file_hash', sha256).limit(1);
+    if (dup?.length && !payload.allowDuplicate) {
+      cleanup();
+      return res.status(409).json({
+        success: false,
+        error: `This exact file is already in the library as "${dup[0].title}".`,
+        duplicateOf: dup[0].id,
+      });
+    }
+
+    // 1. Stream the original file to storage
     const safeName = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
     const storagePath = `modules/${Date.now()}_${safeName}`;
     const { error: storageError } = await supabase.storage
       .from(config.storageBucket)
-      .upload(storagePath, file.buffer, { contentType: file.mimetype, upsert: false });
+      .upload(storagePath, fs.createReadStream(file.path) as any, {
+        contentType: 'application/pdf', upsert: false, duplex: 'half',
+      } as any);
+    cleanup();
     if (storageError) {
       return res.status(500).json({
         success: false,
@@ -536,10 +592,7 @@ router.post('/modules/upload', requireAuth(), requireAdminOrHigher(), upload.sin
       });
     }
 
-    // 2. Pull text out of the PDF unless the admin pasted content manually
-    const extracted = payload.fullContent ? '' : await extractPdfText(file.buffer, file.mimetype, file.originalname);
-
-    // 3. Create the module row
+    // 2. Create the module row; text comes from ingestion
     const { data: moduleRow, error: createError } = await supabase.from('training_modules').insert({
       title: payload.title,
       description: payload.description || null,
@@ -564,7 +617,7 @@ router.post('/modules/upload', requireAuth(), requireAdminOrHigher(), upload.sin
       medium_tags: payload.mediumTags || [],
       language: payload.language || 'English',
       tags: payload.tags || [],
-      full_content: payload.fullContent || extracted,
+      full_content: payload.fullContent || '',
       target_clusters: payload.targetClusters || [],
       contextual_metadata: payload.contextualMetadata || {},
       is_ncert: payload.isNcert ?? false,
@@ -572,6 +625,8 @@ router.post('/modules/upload', requireAuth(), requireAdminOrHigher(), upload.sin
       pdf_storage_path: storagePath,
       file_name: file.originalname,
       file_size_bytes: file.size,
+      file_hash: sha256,
+      ingestion_status: 'queued',
       edition_label: payload.editionLabel || null,
       publication_year: payload.publicationYear || null,
       version_label: payload.versionLabel || null,
@@ -585,18 +640,17 @@ router.post('/modules/upload', requireAuth(), requireAdminOrHigher(), upload.sin
       throw createError;
     }
 
-    console.log('[Backend] Module uploaded:', moduleRow.id, `(${extracted.length} chars extracted)`);
-
-    // 4. Split into chunks + embeddings for retrieval
-    const indexing = moduleRow.full_content ? await indexModule(req, moduleRow.id) : null;
-    const { data: fresh } = await supabase.from('training_modules').select('*').eq('id', moduleRow.id).single();
+    // 3. Queue ingestion: pages, OCR, chunks, embeddings (runs in the AI service)
+    const ingestion = await ingestModule(req, moduleRow.id, payload.fullContent ? 'text' : 'pdf');
+    console.log('[Backend] Module uploaded:', moduleRow.id, ingestion.success === false ? ingestion.error : 'ingestion queued');
 
     res.status(201).json({
       success: true,
-      message: 'Module uploaded successfully',
-      data: { module: rowToModule(fresh || moduleRow), extractedChars: extracted.length, indexing },
+      message: 'Module uploaded; text extraction and indexing are running',
+      data: { module: rowToModule({ ...moduleRow, ingestion_status: ingestion.success === false ? 'failed' : 'queued' }), ingestion },
     });
   } catch (error: any) {
+    cleanup();
     console.error('Module upload failure:', error);
     res.status(500).json({ success: false, error: error.message || 'Internal server error processing asset.' });
   }
@@ -611,55 +665,56 @@ function firstRow(x: any) {
 // RAG: module chunks and issue AI answers (admin dashboard)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Ask the AI service to (re)build a module's chunks + embeddings. Never throws. */
-async function indexModule(req: Request, moduleId: string): Promise<any> {
+/**
+ * Ask the AI service to (re)ingest a module in the background: 'pdf' re-reads
+ * the stored PDF (page text, OCR for scanned pages); 'text' re-chunks the
+ * module's current text. Never throws.
+ */
+async function ingestModule(req: Request, moduleId: string, source: 'pdf' | 'text'): Promise<any> {
   try {
-    const aiRes = await fetch(`${config.aiServiceUrl}/api/modules/${moduleId}/index`, {
+    const aiRes = await fetch(`${config.aiServiceUrl}/api/modules/${moduleId}/ingest`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: req.headers.authorization || '' },
+      body: JSON.stringify({ source }),
     });
     const body: any = await aiRes.json().catch(() => ({}));
     if (!aiRes.ok) return { success: false, error: body.error || `AI service returned ${aiRes.status}` };
     return body;
   } catch (err: any) {
-    console.warn('[Backend] Chunk indexing failed (AI service unreachable):', err?.message);
+    console.warn('[Backend] Ingestion could not start (AI service unreachable):', err?.message);
+    await supabase.from('training_modules').update({ ingestion_status: 'failed' }).eq('id', moduleId);
     return { success: false, error: 'AI service unreachable' };
   }
 }
 
 /**
  * POST /api/dashboard/modules/:id/reindex
- * Re-extract the stored PDF page by page and rebuild its chunks. Use for
- * modules uploaded before chunking existed, or after changing the text.
+ * Re-ingest the module. A PDF is read again from storage; otherwise its text
+ * is re-chunked. The old chunks stay until the new ones are ready.
  */
 router.post('/modules/:id/reindex', requireAuth(), requireAdminOrHigher(), async (req: Request, res: Response) => {
   try {
     const { data: m, error } = await supabase
-      .from('training_modules').select('id, pdf_storage_path, file_name, full_content')
+      .from('training_modules').select('id, pdf_storage_path, file_name')
       .eq('id', req.params.id).maybeSingle();
     if (error) throw error;
     if (!m) return res.status(404).json({ success: false, error: 'Module not found' });
-
-    let extractedChars: number | null = null;
     const isPdf = (m.pdf_storage_path || m.file_name || '').toLowerCase().endsWith('.pdf');
-    if (m.pdf_storage_path && isPdf) {
-      const { data: blob, error: dlError } = await supabase.storage.from(config.storageBucket).download(m.pdf_storage_path);
-      if (dlError || !blob) {
-        return res.status(500).json({ success: false, error: `Could not read the stored file: ${dlError?.message}` });
-      }
-      const text = await extractPdfText(Buffer.from(await blob.arrayBuffer()), 'application/pdf', m.file_name || 'file.pdf');
-      if (text) {
-        await supabase.from('training_modules').update({ full_content: text }).eq('id', m.id);
-        extractedChars = text.length;
-      }
-    }
-
-    const indexing = await indexModule(req, m.id);
-    res.status(indexing.success === false ? 502 : 200).json({ success: indexing.success !== false, extractedChars, indexing });
+    const source = req.body?.source === 'text' || !(m.pdf_storage_path && isPdf) ? 'text' : 'pdf';
+    const ingestion = await ingestModule(req, m.id, source);
+    res.status(ingestion.success === false ? 502 : 202).json({ success: ingestion.success !== false, ingestion });
   } catch (error: any) {
     console.error('Reindex module error:', error);
     res.status(500).json({ success: false, error: error.message || 'Internal server error' });
   }
+});
+
+/** GET /api/dashboard/modules/:id/ingestion  — latest ingestion job and its report */
+router.get('/modules/:id/ingestion', requireAuth(), async (req: Request, res: Response) => {
+  const { data, error } = await supabase.from('ingestion_jobs').select('*')
+    .eq('module_id', req.params.id).order('created_at', { ascending: false }).limit(5);
+  if (error) return res.status(500).json({ success: false, error: error.message });
+  res.json({ success: true, data: { jobs: data || [] } });
 });
 
 /**
@@ -678,7 +733,7 @@ router.get('/modules/:id/chunks', requireAuth(), async (req: Request, res: Respo
 
     let query = supabase
       .from('module_chunks')
-      .select('id, chunk_index, content, page_start, page_end, char_count', { count: 'exact' })
+      .select('id, chunk_index, content, page_start, page_end, char_count, heading, book_page_start, book_page_end, kind', { count: 'exact' })
       .eq('module_id', req.params.id)
       .order('chunk_index', { ascending: true })
       .range(offset, offset + limit - 1);
@@ -698,6 +753,7 @@ router.get('/modules/:id/chunks', requireAuth(), async (req: Request, res: Respo
         chunks: (data || []).map((c: any) => ({
           id: c.id, chunkIndex: c.chunk_index, content: c.content,
           pageStart: c.page_start, pageEnd: c.page_end, charCount: c.char_count,
+          heading: c.heading, bookPageStart: c.book_page_start, bookPageEnd: c.book_page_end, kind: c.kind,
         })),
         total: count ?? 0, embeddedCount: embeddedCount ?? 0, limit, offset,
       },

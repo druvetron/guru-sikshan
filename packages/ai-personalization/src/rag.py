@@ -18,6 +18,7 @@ import math
 import re
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -27,13 +28,10 @@ from supabase_client import db
 INSUFFICIENT_ANSWER = (
     "I don't have enough information in the provided context to answer this question."
 )
+BUSY_ANSWER = "The assistant has reached today's usage limit. Please try again tomorrow."
 
 EMBEDDING_MODEL = "gemini-embedding-001"
 EMBEDDING_DIMS = 768
-
-CHUNK_TARGET_CHARS = 1000   # a chunk is closed once it passes this size
-CHUNK_MAX_CHARS = 1400
-CHUNK_OVERLAP_CHARS = 150   # carried into the next chunk so ideas are not cut in half
 
 # Relevance gate, calibrated on gemini-embedding-001 (768 dims) with the Life
 # Skills Class VIII manual: questions the book answers scored 0.64-0.77 on
@@ -60,6 +58,27 @@ _STOPWORDS = {
 }
 
 
+# Classroom words teachers use → words the books use. Only widens the
+# full-text candidate search; relevance is still judged on the question.
+VOCAB_BRIDGE = {
+    "fighting": ["conflict", "anger", "violence"], "fight": ["conflict", "anger"],
+    "shouting": ["anger", "conflict"], "yelling": ["anger"], "bully": ["bullying", "peer"],
+    "bullying": ["peer", "harassment"], "naughty": ["behaviour", "discipline"],
+    "misbehave": ["behaviour", "discipline"], "misbehaving": ["behaviour", "discipline"],
+    "noisy": ["discipline", "classroom"], "noise": ["discipline"], "talking": ["discipline"],
+    "exam": ["examination", "stress", "anxiety"], "exams": ["examination", "stress"],
+    "tension": ["stress", "anxiety"], "worried": ["anxiety", "stress"], "scared": ["fear", "anxiety"],
+    "sad": ["emotions", "feelings"], "crying": ["emotions", "feelings"], "angry": ["anger", "emotions"],
+    "shy": ["confidence", "self-esteem"], "confidence": ["self-esteem", "self-awareness"],
+    "phone": ["media", "technology"], "mobile": ["media", "technology"], "internet": ["media"],
+    "absent": ["attendance", "dropout"], "absenteeism": ["attendance"], "dropout": ["attendance"],
+    "drugs": ["substance", "abuse"], "smoking": ["substance", "tobacco"],
+    "friends": ["peer", "friendship"], "pressure": ["peer", "stress"],
+    "weak": ["slow", "learners", "remedial"], "slow": ["learners", "remedial"],
+    "parents": ["family", "parent"], "decision": ["decision-making"], "decide": ["decision-making"],
+}
+
+
 # ── Text helpers ────────────────────────────────────────────────────────────
 
 def keywords(text: str, limit: int = 10) -> List[str]:
@@ -71,75 +90,14 @@ def keywords(text: str, limit: int = 10) -> List[str]:
     return out[:limit]
 
 
-_NOISE_LINE = re.compile(r"^\s*([nlqv•▪●◦·\-–_.*]\s*)+$")
-
-
-def _clean(page: str) -> str:
-    """Drop PDF artefacts: lines that are only bullet glyphs ('n n n'), rules or dots."""
-    lines = []
-    for line in page.splitlines():
-        if _NOISE_LINE.match(line):
-            continue
-        line = re.sub(r"[ \t]+", " ", line).strip()
-        if line:
-            lines.append(line)
-    return "\n".join(lines)
-
-
 def chunk_text(full_content: str) -> List[Dict[str, Any]]:
-    """
-    Split module text into overlapping chunks. Pages are separated by form feeds
-    (\\f) when the backend extracted them page by page; then each chunk records
-    the pages it spans. Without page breaks page_start/page_end are None.
-    """
-    has_pages = "\f" in full_content
-    pages = full_content.split("\f") if has_pages else [full_content]
-
-    # (page_no, line) for every non-empty line; long lines are split on sentences
-    lines: List[tuple] = []
-    for i, page in enumerate(pages, start=1):
-        for line in _clean(page).splitlines():
-            while len(line) > CHUNK_MAX_CHARS:
-                cut = line.rfind(". ", 0, CHUNK_MAX_CHARS)
-                cut = cut + 1 if cut > CHUNK_TARGET_CHARS // 2 else CHUNK_MAX_CHARS
-                lines.append((i if has_pages else None, line[:cut].strip()))
-                line = line[cut:].strip()
-            if line:
-                lines.append((i if has_pages else None, line))
-
-    chunks: List[Dict[str, Any]] = []
-    current: List[tuple] = []
-    size = 0
-
-    def emit():
-        text = "\n".join(l for _, l in current).strip()
-        if not text:
-            return
-        page_nos = [p for p, _ in current if p is not None]
-        chunks.append({
-            "chunk_index": len(chunks),
-            "content": text,
-            "page_start": min(page_nos) if page_nos else None,
-            "page_end": max(page_nos) if page_nos else None,
-            "char_count": len(text),
-        })
-
-    for page_no, line in lines:
-        current.append((page_no, line))
-        size += len(line) + 1
-        if size >= CHUNK_TARGET_CHARS:
-            emit()
-            # keep the last lines (up to the overlap size) as the start of the next chunk
-            tail, tail_size = [], 0
-            for item in reversed(current):
-                if tail_size + len(item[1]) > CHUNK_OVERLAP_CHARS:
-                    break
-                tail.insert(0, item)
-                tail_size += len(item[1]) + 1
-            current, size = tail, tail_size
-    if current and (not chunks or size > CHUNK_OVERLAP_CHARS):
-        emit()
-    return chunks
+    """Chunks for a module's text (pages separated by form feeds). See ingest.chunk_pages."""
+    import ingest
+    pages = full_content.split("\f") if "\f" in full_content else [full_content]
+    split = [ingest.split_page_number(p) for p in pages]
+    pages = [t for t, _ in split]
+    book = ingest.book_page_numbers([n for _, n in split]) if len(pages) > 1 else None
+    return ingest.chunk_pages(pages, book)
 
 
 # ── Embeddings ──────────────────────────────────────────────────────────────
@@ -161,14 +119,28 @@ def _retry_delay(e: Exception) -> float:
     return float(m.group(1)) + 1 if m else 61.0
 
 
-def _embed(texts: List[str], task_type: str, patient: bool = False) -> Optional[List[List[float]]]:
+def _is_daily_quota(e: Exception) -> bool:
+    return "PerDay" in str(e)
+
+
+# When the daily embedding quota is used up, questions skip vector search (and
+# its retries) until the quota resets, instead of waiting seconds every time.
+_query_embed_blocked_until = 0.0
+
+
+def _embed(texts: List[str], task_type: str, patient: bool = False,
+           on_wait=None) -> Optional[List[List[float]]]:
     """
     Gemini embeddings. None when no API key is configured. With patient=True
     (background indexing) a rate limit waits for the quota window and retries;
-    otherwise it retries twice quickly and then raises.
+    a used-up daily quota waits until it resets (calling on_wait(seconds) so
+    the library can say so). Otherwise it retries twice quickly and then raises.
     """
+    global _query_embed_blocked_until
     if not settings.GEMINI_API_KEY:
         return None
+    if not patient and time.time() < _query_embed_blocked_until:
+        raise EmbeddingQuota("Gemini's daily embedding quota is used up")
     from google.genai import types
     out: List[List[float]] = []
     for start in range(0, len(texts), EMBED_BATCH):
@@ -176,6 +148,7 @@ def _embed(texts: List[str], task_type: str, patient: bool = False) -> Optional[
         waits = 0
         while True:
             try:
+                settings.count_llm_call("embed")
                 resp = settings._client.models.embed_content(
                     model=EMBEDDING_MODEL, contents=batch,
                     config=types.EmbedContentConfig(task_type=task_type,
@@ -184,6 +157,15 @@ def _embed(texts: List[str], task_type: str, patient: bool = False) -> Optional[
                 out.extend(e.values for e in resp.embeddings)
                 break
             except Exception as e:
+                if not patient and _is_daily_quota(e):
+                    _query_embed_blocked_until = time.time() + min(_retry_delay(e), 3600.0)
+                    raise EmbeddingQuota("Gemini's daily embedding quota is used up") from e
+                if patient and _is_daily_quota(e):
+                    delay = min(_retry_delay(e), 3600.0)
+                    if on_wait:
+                        on_wait(delay)
+                    time.sleep(delay)
+                    continue
                 waits += 1
                 if not _is_busy(e) or waits > (EMBED_MAX_WAITS if patient else 2):
                     raise
@@ -200,6 +182,7 @@ def _vec(values: List[float]) -> str:
 
 _generation: Dict[str, int] = {}   # module_id -> latest indexing run (stops stale threads)
 _lock = threading.Lock()
+_cache_version = 0                 # bumped when the library changes; old cached answers are dropped
 
 
 def _set_module(module_id: str, **fields) -> None:
@@ -208,50 +191,38 @@ def _set_module(module_id: str, **fields) -> None:
 
 def index_module(module_id: str, wait_for_embeddings: bool = False) -> Dict[str, Any]:
     """
-    (Re)build the chunks of one module. Chunks are stored at once; embeddings
-    are added by a background thread (a 280-page book takes ~5 minutes on a
-    free-tier Gemini key) unless wait_for_embeddings is True.
+    Re-chunk a module from its stored text (see ingest.py for PDFs). Runs the
+    ingestion job now; embeddings follow in the background unless
+    wait_for_embeddings is True.
     """
+    import ingest
     t0 = time.time()
-    client = db.client
-    rows = client.table("training_modules").select("id, title, full_content").eq("id", module_id).execute().data
-    if not rows:
-        raise ValueError("Module not found")
-    module = rows[0]
-    chunks = chunk_text(module.get("full_content") or "")
+    job = ingest.start(module_id, source="text", wait=True)
+    if job.get("status") == "failed":
+        raise ValueError(job.get("error") or "Indexing failed")
+    if wait_for_embeddings and settings.GEMINI_API_KEY:
+        with _lock:
+            _generation[module_id] = _generation.get(module_id, 0) + 1
+            gen = _generation[module_id]
+        _embed_module(module_id, gen)
+    m = (db.client.table("training_modules").select("title, chunk_count, page_count, embedding_status")
+         .eq("id", module_id).execute().data or [{}])[0]
+    return {
+        "module_id": module_id, "title": m.get("title"), "chunks": m.get("chunk_count"),
+        "pages": m.get("page_count"), "embedding_status": m.get("embedding_status"),
+        "embedding_model": EMBEDDING_MODEL if settings.GEMINI_API_KEY else None,
+        "job_id": job.get("id"), "seconds": round(time.time() - t0, 2),
+    }
 
+
+def embed_module_async(module_id: str) -> None:
+    """Start (or restart) background embedding of a module's chunks."""
+    global _cache_version
+    _cache_version += 1
     with _lock:
         _generation[module_id] = _generation.get(module_id, 0) + 1
         gen = _generation[module_id]
-
-    client.table("module_chunks").delete().eq("module_id", module_id).execute()
-    records = [{"module_id": module_id, **c} for c in chunks]
-    for start in range(0, len(records), 200):
-        client.table("module_chunks").insert(records[start:start + 200]).execute()
-
-    pages = [c["page_end"] for c in chunks if c.get("page_end")]
-    status = "pending" if (chunks and settings.GEMINI_API_KEY) else "skipped"
-    _set_module(module_id, chunk_count=len(chunks), page_count=max(pages) if pages else None,
-                embedding_model=None, embedding_status=status, embedding_error=None,
-                indexed_at=datetime.now(timezone.utc).isoformat())
-
-    if status == "pending":
-        if wait_for_embeddings:
-            _embed_module(module_id, gen)
-        else:
-            threading.Thread(target=_embed_module, args=(module_id, gen), daemon=True).start()
-
-    result = {
-        "module_id": module_id,
-        "title": module.get("title"),
-        "chunks": len(chunks),
-        "pages": max(pages) if pages else None,
-        "embedding_status": "done" if wait_for_embeddings and status == "pending" else status,
-        "embedding_model": EMBEDDING_MODEL if status == "pending" else None,
-        "seconds": round(time.time() - t0, 2),
-    }
-    print(f"[rag] Indexed '{module.get('title')}': {result}")
-    return result
+    threading.Thread(target=_embed_module, args=(module_id, gen), daemon=True).start()
 
 
 def _embed_module(module_id: str, gen: int) -> None:
@@ -268,11 +239,20 @@ def _embed_module(module_id: str, gen: int) -> None:
                     .order("chunk_index").limit(EMBED_BATCH).execute().data or [])
             if not rows:
                 break
-            vectors = _embed([r["content"] for r in rows], "RETRIEVAL_DOCUMENT", patient=True)
+            def waiting(seconds: float) -> None:
+                _set_module(module_id, embedding_error=(
+                    f"Gemini's daily embedding quota is used up. Waiting about {max(1, round(seconds / 60))} min "
+                    "for it to reset; until then this book is searched by keywords."))
+                print(f"[rag] {module_id}: daily embedding quota used up, waiting {int(seconds)} s")
+
+            vectors = _embed([r["content"] for r in rows], "RETRIEVAL_DOCUMENT", patient=True, on_wait=waiting)
+            _set_module(module_id, embedding_error=None)
             for r, v in zip(rows, vectors):
                 client.table("module_chunks").update({"embedding": _vec(v)}).eq("id", r["id"]).execute()
             done += len(rows)
         _set_module(module_id, embedding_status="done", embedding_model=EMBEDDING_MODEL)
+        global _cache_version
+        _cache_version += 1
         print(f"[rag] Embedded {done} chunks of module {module_id}")
     except Exception as e:
         print(f"[rag] Embedding stopped for module {module_id} after {done} chunks: {e}")
@@ -281,21 +261,23 @@ def _embed_module(module_id: str, gen: int) -> None:
 
 
 def index_unindexed_modules() -> None:
-    """Startup helper: chunk modules that have text but no chunks, and finish
-    embeddings that were interrupted (e.g. by a restart)."""
+    """Startup helper: finish ingestion jobs a restart interrupted, chunk modules
+    that have text but no chunks, and finish interrupted embeddings."""
+    import ingest
     try:
         rows = (db.client.table("training_modules")
-                .select("id, full_content, chunk_count, embedding_status").execute().data or [])
+                .select("id, chunk_count, embedding_status, ingestion_status, pdf_storage_path")
+                .execute().data or [])
         for row in rows:
-            if not (row.get("full_content") or "").strip():
-                continue
-            if not row.get("chunk_count"):
-                index_module(row["id"])
+            if row.get("ingestion_status") in ("queued", "processing"):
+                ingest.start(row["id"], source="pdf" if row.get("pdf_storage_path") else "text")
+            elif not row.get("chunk_count"):
+                has_text = (db.client.table("training_modules").select("id").eq("id", row["id"])
+                            .neq("full_content", "").execute().data)
+                if has_text:
+                    ingest.start(row["id"], source="text")
             elif row.get("embedding_status") in ("pending", "in_progress", "failed") and settings.GEMINI_API_KEY:
-                with _lock:
-                    _generation[row["id"]] = _generation.get(row["id"], 0) + 1
-                    gen = _generation[row["id"]]
-                threading.Thread(target=_embed_module, args=(row["id"], gen), daemon=True).start()
+                embed_module_async(row["id"])
     except Exception as e:
         print(f"[rag] Startup indexing skipped: {e}")
 
@@ -338,7 +320,8 @@ def retrieve(query: str, k: int = 3) -> Dict[str, Any]:
     idf: Dict[str, float] = {}
     if terms:
         t = time.time()
-        tsq = " | ".join(terms)
+        bridged = [w for t in terms for w in VOCAB_BRIDGE.get(t, [])]
+        tsq = " | ".join(dict.fromkeys(re.sub(r"[^a-z0-9]", "", w) for w in terms + bridged if w))
         for pos, row in enumerate(client.rpc("search_chunks_text",
                                              {"q": tsq, "match_count": CANDIDATES}).execute().data or []):
             c = candidates.setdefault(row["id"], dict(row))
@@ -367,7 +350,7 @@ def retrieve(query: str, k: int = 3) -> Dict[str, Any]:
                 method = "hybrid"
             timings["vector_search_ms"] = int((time.time() - t) * 1000)
         except Exception as e:
-            print(f"[rag] Vector search unavailable, using keywords only: {e}")
+            print(f"[rag] Vector search unavailable, using keywords only: {str(e)[:160]}")
 
     # 3. Score every candidate. Chunks of modules whose embeddings are not
     #    finished yet are judged on keywords alone.
@@ -421,7 +404,11 @@ def retrieve(query: str, k: int = 3) -> Dict[str, Any]:
             "chunk_index": c.get("chunk_index"),
             "page_start": c.get("page_start"),
             "page_end": c.get("page_end"),
+            "book_page_start": c.get("book_page_start"),
+            "book_page_end": c.get("book_page_end"),
+            "heading": c.get("heading"),
             "content": c.get("content"),
+            "relevance": _relevance(c),
             "similarity": c.get("similarity"),
             "keyword_coverage": c.get("keyword_coverage"),
             "matched_terms": c.get("matched_terms"),
@@ -461,6 +448,47 @@ def retrieve(query: str, k: int = 3) -> Dict[str, Any]:
     }
 
 
+def _relevance(c: Dict[str, Any]) -> float:
+    """0-1 relevance of one chunk (shown as a % beside it): similarity scaled
+    between 0.60 and 0.80, blended with keyword coverage."""
+    coverage = c.get("keyword_coverage") or 0.0
+    sim = c.get("similarity")
+    if sim is None:
+        return round(0.8 * coverage, 3)
+    sim_norm = min(max((sim - 0.60) / (0.80 - 0.60), 0.0), 1.0)
+    return round(0.75 * sim_norm + 0.25 * coverage, 3)
+
+
+def pages_label(s: Dict[str, Any]) -> str:
+    """'book pp. 163-165' when printed page numbers are known, else 'PDF p. 170'."""
+    if s.get("book_page_start"):
+        a, b = s["book_page_start"], s.get("book_page_end") or s["book_page_start"]
+        return f"book p. {a}" if a == b else f"book pp. {a}-{b}"
+    if s.get("page_start"):
+        a, b = s["page_start"], s.get("page_end") or s["page_start"]
+        return f"PDF p. {a}" if a == b else f"PDF pp. {a}-{b}"
+    return ""
+
+
+def source_line(sources: List[Dict[str, Any]], cited: Optional[List[int]] = None) -> Dict[str, Any]:
+    """The source bar: book, pages and heading, built from chunks (never from model text)."""
+    use = [x for x in sources if not cited or x["n"] in cited] or sources
+    if not use:
+        return {}
+    best = use[0]
+    same_book = [x for x in use if x["module_id"] == best["module_id"]]
+    key = "book_page_start" if all(x.get("book_page_start") for x in same_book) else "page_start"
+    end_key = key.replace("start", "end")
+    lo = min(x[key] for x in same_book if x.get(key))  if any(x.get(key) for x in same_book) else None
+    hi = max((x.get(end_key) or x.get(key)) for x in same_book if x.get(key)) if lo else None
+    pages = ""
+    if lo:
+        prefix = "book" if key == "book_page_start" else "PDF"
+        pages = f"{prefix} p. {lo}" if lo == hi else f"{prefix} pp. {lo}-{hi}"
+    return {"document": best["document"], "module_id": best["module_id"], "pages": pages,
+            "heading": best.get("heading"), "other_books": sorted({x["document"] for x in use} - {best["document"]})}
+
+
 def _confidence(sources: List[Dict[str, Any]], method: str) -> float:
     if not sources:
         return 0.0
@@ -487,11 +515,8 @@ def _label(confidence: float) -> str:
 def _context_block(sources: List[Dict[str, Any]]) -> str:
     parts = []
     for s in sources:
-        pages = ""
-        if s.get("page_start"):
-            pages = f", page {s['page_start']}" if s["page_start"] == s.get("page_end") \
-                else f", pages {s['page_start']}-{s['page_end']}"
-        parts.append(f"[{s['n']}] ({s['document']}{pages})\n{s['content']}")
+        label = ", ".join(x for x in (s["document"], pages_label(s), s.get("heading")) if x)
+        parts.append(f"[{s['n']}] ({label})\n{s['content']}")
     return "\n\n".join(parts)
 
 
@@ -526,8 +551,11 @@ Context:
 Question: {question}
 
 Answer:"""
+    base["prompt"] = prompt
     try:
         text = settings.gemini_model(temperature=0.2).generate_content(prompt).text.strip()
+    except settings.BudgetExceeded:
+        return {**base, "answer": BUSY_ANSWER, "status": "error", "synthesis_ms": int((time.time() - t0) * 1000)}
     except Exception as e:
         return {**base, "answer": f"The AI model could not answer right now ({str(e)[:120]}).",
                 "status": "error", "synthesis_ms": int((time.time() - t0) * 1000)}
@@ -542,8 +570,23 @@ Answer:"""
             "synthesis_ms": int((time.time() - t0) * 1000)}
 
 
+_answer_cache: "OrderedDict[str, tuple]" = OrderedDict()
+_ANSWER_CACHE_SIZE = 200
+
+
+def _cache_key(question: str, k: int, audience: str) -> str:
+    return f"{_cache_version}|{k}|{audience}|" + re.sub(r"\s+", " ", question.strip().lower())
+
+
 def answer_question(question: str, k: int = 3, audience: str = "a school teacher") -> Dict[str, Any]:
-    """retrieve + synthesize, in the shape stored in issue_ai_answers."""
+    """retrieve + synthesize, in the shape stored in issue_ai_answers. Identical
+    questions are answered from a small cache until the library changes."""
+    key = _cache_key(question, k, audience)
+    hit = _answer_cache.get(key)
+    if hit:
+        _answer_cache.move_to_end(key)
+        return {**hit[0], "signals": {**hit[0]["signals"], "cached": True}}
+
     r = retrieve(question, k=k)
     s = synthesize(question, r, audience=audience)
     sufficient = s["status"] == "answered"
@@ -554,7 +597,7 @@ def answer_question(question: str, k: int = 3, audience: str = "a school teacher
             {"document": x["document"], "chunk_index": x["chunk_index"], "similarity": x["similarity"]}
             for x in r["sources"]
         ]
-    return {
+    result = {
         "question": question,
         "answer": s["answer"],
         "status": s["status"],
@@ -562,6 +605,45 @@ def answer_question(question: str, k: int = 3, audience: str = "a school teacher
         "confidence_label": r["confidence_label"] if sufficient else "none",
         # Per the product rule: no top-k sources when the context cannot answer
         "sources": r["sources"] if sufficient else [],
+        "candidate_sources": r["sources"],
+        "cited": s.get("cited", []),
+        "source": source_line(r["sources"], s.get("cited")) if sufficient else {},
         "signals": signals,
         "model": s.get("model"),
+        "prompt": s.get("prompt"),
     }
+    if s["status"] != "error":
+        _answer_cache[key] = (result,)
+        if len(_answer_cache) > _ANSWER_CACHE_SIZE:
+            _answer_cache.popitem(last=False)
+    return result
+
+
+def chunk_snapshot(sources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """What a log row keeps of each chunk: enough to show it again later."""
+    keep = ("n", "chunk_id", "module_id", "document", "chunk_index", "page_start", "page_end",
+            "book_page_start", "book_page_end", "heading", "content", "relevance", "similarity",
+            "keyword_coverage", "matched_terms", "text_rank", "vector_rank", "rrf_score", "judged_by")
+    return [{k: x.get(k) for k in keep} for x in sources]
+
+
+def log_interaction(source: str, question: str, result: Dict[str, Any], *, session_id: str = None,
+                    issue_id: str = None, teacher_id: str = None, chunks: Optional[List[Dict[str, Any]]] = None,
+                    answer: str = None, verdict: str = None, prompt: str = None,
+                    latency_ms: int = None) -> None:
+    """One row in rag_interactions. Never raises."""
+    try:
+        db.client.table("rag_interactions").insert({
+            "source": source, "question": question[:4000], "session_id": session_id, "issue_id": issue_id,
+            "teacher_id": teacher_id,
+            "chunks": chunk_snapshot(chunks if chunks is not None else result.get("candidate_sources") or []),
+            "answer": answer if answer is not None else result.get("answer"),
+            "verdict": verdict or result.get("status"),
+            "prompt": prompt if prompt is not None else result.get("prompt"),
+            "model": result.get("model"),
+            "signals": result.get("signals") or {},
+            "latency_ms": latency_ms if latency_ms is not None else
+            (result.get("signals") or {}).get("timings_ms", {}).get("total_ms"),
+        }).execute()
+    except Exception as e:
+        print(f"[rag] Could not log interaction: {e}")

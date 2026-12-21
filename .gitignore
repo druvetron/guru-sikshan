@@ -2,6 +2,12 @@ node_modules/
 __pycache__/
 *.pyc
 .env
+.env.*
+!.env.example
 dist/
 .venv/
 postgres-data/
+backups/
+.pytest_cache/
+*.log
+.DS_Store

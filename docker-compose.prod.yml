@@ -1,0 +1,40 @@
+# Production / staging overrides: HTTPS through Caddy, nothing else published.
+#   DOMAIN=guru.example.org docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+services:
+  ai-personalization:
+    environment:
+      - APP_ENV=${APP_ENV:-production}
+    deploy:
+      resources:
+        limits:
+          memory: 2g
+
+  backend-api:
+    ports: !reset []
+    environment:
+      - APP_ENV=${APP_ENV:-production}
+      - TRUST_PROXY=2          # Caddy → nginx (web) → backend
+
+  web:
+    ports: !reset []
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      - DOMAIN=${DOMAIN:?Set DOMAIN to the public host name}
+      - ACME_EMAIL=${ACME_EMAIL:-}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - web
+
+volumes:
+  caddy_data:
+  caddy_config:
